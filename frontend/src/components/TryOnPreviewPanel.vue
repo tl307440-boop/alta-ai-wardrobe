@@ -10,6 +10,7 @@ import type { CustomStudioModel, OutfitPlanVo, TryOnJob, VisualPieceFeature } fr
 import AppIcon from './AppIcon.vue';
 import AltaProgressBar from './AltaProgressBar.vue';
 import GarmentVisual from './GarmentVisual.vue';
+import SetPlanCoverButton from './SetPlanCoverButton.vue';
 
 const props = defineProps<{
   plan: OutfitPlanVo;
@@ -583,10 +584,12 @@ function togglePieceHighlight(slotKey: string) {
 }
 
 async function handleApplyAsCover(job: TryOnJob) {
-  if (!job.previewImageUrl || applyingCoverId.value !== null) return;
+  if (!job.previewImageUrl || applyingCoverId.value !== null || job.previewImageUrl === props.plan.tryOnImageUrl) {
+    return;
+  }
   applyingCoverId.value = job.id;
   try {
-    await lookbookStore.applyTryOnJobAsCover(job.id);
+    await lookbookStore.applyTryOnJobAsCover(job.id, props.plan.id);
     lookbookStore.selectedTryOnJobId = job.id;
     toast.show('已将该生成图设为当前方案封面');
   } catch (e: any) {
@@ -943,16 +946,14 @@ function downloadPreview() {
             </div>
 
             <div class="absolute top-3 right-3 flex items-center gap-1.5">
-              <button
-                v-if="selectedJob && selectedJob.previewImageUrl !== plan.tryOnImageUrl"
-                type="button"
+              <SetPlanCoverButton
+                v-if="selectedJob?.previewImageUrl"
+                size="md"
+                :is-current-cover="selectedJob.previewImageUrl === plan.tryOnImageUrl"
+                :loading="applyingCoverId === selectedJob.id"
+                :disabled="applyingCoverId !== null && applyingCoverId !== selectedJob.id"
                 @click="handleApplyAsCover(selectedJob)"
-                :disabled="applyingCoverId === selectedJob.id"
-                class="inline-flex items-center gap-1 px-2.5 h-8 rounded-full bg-black/85 hover:bg-black text-white text-[11px] font-medium backdrop-blur-md transition disabled:opacity-60"
-              >
-                <AppIcon v-if="applyingCoverId === selectedJob.id" name="loader" :size="12" class="animate-spin" />
-                {{ applyingCoverId === selectedJob.id ? '保存中...' : '设为本套封面' }}
-              </button>
+              />
               <button
                 type="button"
                 @click="downloadPreview"
@@ -1196,7 +1197,7 @@ function downloadPreview() {
           v-for="job in lookbookStore.tryOnJobs"
           :key="job.id"
           @click="selectHistoryJob(job)"
-          class="group relative w-[92px] shrink-0 rounded-xl overflow-hidden border cursor-pointer transition"
+          class="group relative w-[110px] shrink-0 rounded-xl overflow-hidden border cursor-pointer transition flex flex-col bg-white"
           :class="
             selectedJob?.id === job.id
               ? 'border-black ring-1 ring-black'
@@ -1256,13 +1257,25 @@ function downloadPreview() {
               <AppIcon v-else name="x" :size="11" />
             </button>
           </div>
-          <div class="px-1.5 py-1 bg-white">
-            <div class="text-[10px] text-black truncate">
-              {{ job.planThemeTitle || `方案 #${job.planId}` }}
+          <div class="px-1.5 py-1.5 bg-white flex-1 flex flex-col justify-between">
+            <div>
+              <div class="text-[10px] text-black truncate">
+                {{ job.planThemeTitle || `方案 #${job.planId}` }}
+              </div>
+              <div class="text-[9.5px] font-mono text-[#666666] flex items-center justify-between">
+                <span>#{{ job.id }}</span>
+                <span>{{ formatShortTime(job.createdAt) }}</span>
+              </div>
             </div>
-            <div class="text-[9.5px] font-mono text-[#666666] flex items-center justify-between">
-              <span>#{{ job.id }}</span>
-              <span>{{ formatShortTime(job.createdAt) }}</span>
+            <div v-if="job.previewImageUrl" class="mt-1.5">
+              <SetPlanCoverButton
+                size="xs"
+                :is-current-cover="job.previewImageUrl === plan.tryOnImageUrl"
+                :loading="applyingCoverId === job.id"
+                :disabled="applyingCoverId !== null && applyingCoverId !== job.id"
+                :emphasized="selectedJob?.id === job.id"
+                @click="handleApplyAsCover(job)"
+              />
             </div>
           </div>
         </div>
