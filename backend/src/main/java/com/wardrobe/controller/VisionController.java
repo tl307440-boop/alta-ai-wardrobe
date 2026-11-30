@@ -1,8 +1,10 @@
 package com.wardrobe.controller;
 
 import com.wardrobe.common.Result;
+import com.wardrobe.model.dto.AiJobDto;
 import com.wardrobe.model.dto.VisionDto;
 import com.wardrobe.security.UserContextHolder;
+import com.wardrobe.service.AiAsyncJobService;
 import com.wardrobe.service.VisionRecognitionService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
@@ -15,6 +17,7 @@ import java.math.BigDecimal;
 @RequiredArgsConstructor
 public class VisionController {
     private final VisionRecognitionService visionService;
+    private final AiAsyncJobService aiAsyncJobService;
 
     @PostMapping("/recognize-item")
     public Result<VisionDto.ItemRecognitionVo> recognizeItem(
@@ -54,6 +57,25 @@ public class VisionController {
             @RequestParam(value = "removeWhiteBg", defaultValue = "true") boolean removeWhiteBg) {
         return Result.ok(visionService.reconstructGarmentFlatLay(
                 UserContextHolder.getUserId(), file, cropFile, cutoutFile, name, category, color, material, styleTags, removeWhiteBg));
+    }
+
+    /** Async persistent job entrypoint for Studio Flat-Lay Reconstruction (survives tab switches / page refresh). */
+    @PostMapping("/reconstruct-flatlay/jobs")
+    public Result<AiJobDto.JobVo> submitFlatLayJob(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "cropFile", required = false) MultipartFile cropFile,
+            @RequestParam(value = "cutoutFile", required = false) MultipartFile cutoutFile,
+            @RequestParam("name") String name,
+            @RequestParam(value = "category", defaultValue = "top") String category,
+            @RequestParam(value = "color", required = false) String color,
+            @RequestParam(value = "material", required = false) String material,
+            @RequestParam(value = "styleTags", required = false) String styleTags,
+            @RequestParam(value = "removeWhiteBg", defaultValue = "true") boolean removeWhiteBg,
+            @RequestParam(value = "clientRefKey", required = false) String clientRefKey) {
+        return Result.ok("已提交后台 AI 棚拍重建任务",
+                aiAsyncJobService.submitFlatLayJob(
+                        UserContextHolder.getUserId(), file, cropFile, cutoutFile,
+                        name, category, color, material, styleTags, removeWhiteBg, clientRefKey));
     }
 
     @PostMapping("/analyze-inspiration")

@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onActivated, onMounted, reactive, ref, watch } from 'vue';
+import { storeToRefs } from 'pinia';
 import { useRoute, useRouter } from 'vue-router';
 import { visionApi } from '@/api/modules';
 import { useAuthStore } from '@/stores/auth';
 import { useWardrobeStore } from '@/stores/wardrobe';
+import { useVisionStore, type ScanPiece } from '@/stores/vision';
+import { useAiJobsStore } from '@/stores/aiJobs';
 import { useToastStore } from '@/stores/toast';
 import { tryBrowserCutout, trySmartSingleCutout, type CutoutEngineMode } from '@/utils/cutout';
 import {
@@ -27,26 +30,45 @@ import {
   platformBadgeClass,
 } from '@/utils/constants';
 import { cropImageRegion } from '@/utils/crop';
-import type { BoundingBox, DetectedItem, InspirationItemMatch, ItemsDetectionResult } from '@/types';
+import type { BoundingBox, DetectedItem, ItemsDetectionResult } from '@/types';
 import AppIcon from '@/components/AppIcon.vue';
+import AltaProgressBar from '@/components/AltaProgressBar.vue';
 import GarmentSvg from '@/components/GarmentSvg.vue';
 import GarmentVisual from '@/components/GarmentVisual.vue';
 import CutoutMaskEditorModal from '@/components/CutoutMaskEditorModal.vue';
+
+defineOptions({ name: 'VisionStudioView' });
 
 const route = useRoute();
 const router = useRouter();
 const authStore = useAuthStore();
 const wardrobeStore = useWardrobeStore();
+const visionStore = useVisionStore();
+const aiJobsStore = useAiJobsStore();
 const toast = useToastStore();
 
-const scanMode = ref<'item' | 'inspiration'>(
-  route.query.mode === 'inspiration' ? 'inspiration' : 'item'
-);
+const {
+  scanMode,
+  selectedFile,
+  savingItem,
+  cutoutEngineMode,
+  autoFlatLayEnabled,
+  batchFlatLayRunning,
+  detailViewMode,
+  hasRestoredDraft,
+} = storeToRefs(visionStore);
+const itemScan = visionStore.itemScan;
+
+function syncRouteScanMode() {
+  const m = route.query.mode;
+  if (m === 'inspiration' || m === 'item') scanMode.value = m;
+}
+syncRouteScanMode();
 
 watch(
   () => route.query.mode,
-  (m) => {
-    if (m === 'inspiration' || m === 'item') scanMode.value = m;
+  () => {
+    syncRouteScanMode();
   }
 );
 
@@ -67,40 +89,6 @@ interface ScanSample {
   sourceLabel: string;
   sourceType: string;
   pieces: SamplePiece[];
-}
-
-interface ScanPiece {
-  uid: string;
-  selected: boolean;
-  saved: boolean;
-  expanded: boolean;
-  moreOpen: boolean;
-  corrected: boolean;
-  newTag: string;
-  name: string;
-  category: string;
-  color: string;
-  colorHex: string;
-  seasons: string[];
-  styleTags: string[];
-  material: string;
-  price: string | number;
-  svgType: string;
-  originalImageUrl: string;
-  processedImageUrl: string;
-  aiRawResult: string;
-  duplicateOf: string | null;
-  cropFile: File | null;
-  cropDataUrl: string | null;
-  bbox: BoundingBox | null;
-  cutoutFile: File | null;
-  cutoutStatus: 'none' | 'pending' | 'running' | 'done' | 'failed';
-  cutoutEngine: 'segformer' | 'general' | 'manual' | 'ai_flatlay' | 'none';
-  flatLayStatus: 'idle' | 'running' | 'done' | 'failed';
-  flatLayStudioUrl: string | null;
-  flatLayWhiteBgUrl: string | null;
-  cutoutBackupUrl: string | null;
-  activeVisualSource: 'cutout' | 'flatlay';
 }
 
 const SAMPLES: ScanSample[] = [
@@ -136,12 +124,6 @@ const DEFAULT_SVG_BY_CATEGORY: Record<string, string> = {
 };
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
-const selectedFile = ref<File | null>(null);
-const savingItem = ref(false);
-const cutoutEngineMode = ref<CutoutEngineMode>('auto');
-const autoFlatLayEnabled = ref(false);
-const batchFlatLayRunning = ref(false);
-const detailViewMode = ref(false);
 
 const flatLayApiReady = computed(() => {
   const cfg = wardrobeStore.aiConfig;
@@ -158,8 +140,6 @@ const CUTOUT_ENGINE_OPTIONS: Array<{ key: CutoutEngineMode; label: string; hint:
   { key: 'general', label: '单品抠图', hint: '强制使用通用前景抠图，适合平铺/挂拍单品' },
 ];
 
-type ScanPhase = 'idle' | 'bg' | 'category' | 'cutout' | 'finalize' | 'done';
-
 const maskEditor = reactive({
   open: false,
   targetUid: '' as string,
@@ -168,18 +148,9 @@ const maskEditor = reactive({
   cutoutUrl: '',
 });
 
-const itemScan = reactive({
-  sample: null as ScanSample | null,
-  uploadedOriginalDataUrl: null as string | null,
-  uploadedCutoutDataUrl: null as string | null,
-  isScanning: false,
-  phase: 'idle' as ScanPhase,
-  done: false,
-  viewMode: 'original' as 'original' | 'cutout',
-  usedRealLlm: false,
-  notice: '',
-  pieces: [] as ScanPiece[],
-});
+const currentSample = computed(() =>
+  itemScan.sampleId ? SAMPLES.find((s) => s.id === itemScan.sampleId) || null : null
+);
 
 const phaseBannerText = computed(() => {
   switch (itemScan.phase) {
@@ -506,25 +477,40 @@ async function reconstructPieceFlatLay(p: ScanPiece, runId = scanRunId, silent =
     if (p.material) fd.append('material', p.material);
     if (p.styleTags?.length) fd.append('styleTags', p.styleTags.join('、'));
     fd.append('removeWhiteBg', 'true');
+    fd.append('clientRefKey', p.uid);
 
-    const res = await visionApi.reconstructFlatLay(fd);
-    if (runId !== scanRunId) return;
-    p.flatLayStudioUrl = res.studioImageUrl;
-    p.flatLayWhiteBgUrl = res.whiteBgImageUrl;
-    p.processedImageUrl = res.studioImageUrl;
-    p.activeVisualSource = 'flatlay';
-    p.flatLayStatus = 'done';
-    p.cutoutEngine = 'ai_flatlay';
-    if (itemScan.pieces.length === 1) {
-      itemScan.uploadedCutoutDataUrl = res.studioImageUrl;
-      itemScan.viewMode = 'cutout';
+    if (!visionStore.flatLayProgress.active) {
+      visionStore.flatLayProgress.start(`正在提交「${p.name}」后台棚拍重建…`);
     }
+    const job = await aiJobsStore.submitFlatLayJob(fd, p.uid);
+    if (runId !== scanRunId) return;
+    p.flatLayJobId = job.id;
+    visionStore.saveDraftToSession();
+
+    if (job.status === 'QUEUED' || job.status === 'PROCESSING') {
+      if (!silent) {
+        toast.show(`「${p.name}」已提交后台棚拍重建，切页或刷新不会中断`);
+      }
+      return;
+    }
+
+    if (job.status === 'SUCCEEDED') {
+      if (!silent) {
+        toast.show(`「${p.name}」已重建为平整棚拍图`);
+      }
+      return;
+    }
+
+    p.flatLayStatus = 'failed';
     if (!silent) {
-      toast.show(`「${p.name}」已重建为平整棚拍图`);
+      toast.show(job.errorMessage || `「${p.name}」棚拍图生成失败`);
     }
   } catch (e: any) {
     if (runId !== scanRunId) return;
     p.flatLayStatus = 'failed';
+    if (itemScan.pieces.every((x) => x.flatLayStatus !== 'running')) {
+      visionStore.flatLayProgress.fail();
+    }
     if (!silent) {
       toast.show(e?.message || `「${p.name}」棚拍图生成失败`);
     }
@@ -544,19 +530,29 @@ async function runBatchFlatLayReconstruct(runId = scanRunId) {
   );
   if (!targets.length) return;
   batchFlatLayRunning.value = true;
+  visionStore.flatLayProgress.start(`正在批量提交 ${targets.length} 件单品 AI 棚拍重建…`);
   try {
     await Promise.all(targets.map((p) => reconstructPieceFlatLay(p, runId, true)));
     if (runId === scanRunId) {
-      const doneCount = targets.filter((p) => p.flatLayStatus === 'done').length;
-      if (doneCount > 0) {
-        toast.show(`已完成 ${doneCount} 件单品的 AI 平整棚拍重建`);
+      const stillRunning = itemScan.pieces.some((p) => p.flatLayStatus === 'running');
+      if (stillRunning) {
+        toast.show(`已提交 ${targets.length} 件棚拍重建至后台队列，切页不中断`);
       } else {
-        toast.show('棚拍重建未返回有效图片，已保留本地抠图');
+        batchFlatLayRunning.value = false;
+        const doneCount = targets.filter((p) => p.flatLayStatus === 'done').length;
+        if (doneCount > 0) {
+          void visionStore.flatLayProgress.finish();
+          toast.show(`已完成 ${doneCount} 件单品的 AI 平整棚拍重建`);
+        } else {
+          visionStore.flatLayProgress.fail();
+          toast.show('棚拍重建未返回有效图片，已保留本地抠图');
+        }
       }
     }
-  } finally {
-    if (runId === scanRunId) {
+  } catch {
+    if (runId === scanRunId && itemScan.pieces.every((p) => p.flatLayStatus !== 'running')) {
       batchFlatLayRunning.value = false;
+      visionStore.flatLayProgress.fail();
     }
   }
 }
@@ -576,7 +572,7 @@ async function waitForPieceCutout(p: ScanPiece) {
   await cutoutWaiters.get(p.uid)?.promise;
 }
 
-const hasSource = computed(() => !!(itemScan.sample || itemScan.uploadedOriginalDataUrl));
+const hasSource = computed(() => !!(currentSample.value || itemScan.uploadedOriginalDataUrl));
 const selectablePieces = computed(() => itemScan.pieces.filter((p) => !p.saved));
 const selectedCount = computed(() => selectablePieces.value.filter((p) => p.selected).length);
 const allSelected = computed(
@@ -595,6 +591,8 @@ function resetScanResult() {
   itemScan.usedRealLlm = false;
   itemScan.uploadedCutoutDataUrl = null;
   itemScan.viewMode = 'original';
+  batchFlatLayRunning.value = false;
+  visionStore.clearDraft();
 }
 
 function triggerFileUpload() {
@@ -614,7 +612,7 @@ function handleFileUpload(e: Event) {
     return;
   }
   selectedFile.value = file;
-  itemScan.sample = null;
+  itemScan.sampleId = null;
   resetScanResult();
   const reader = new FileReader();
   reader.onload = (ev) => {
@@ -628,7 +626,7 @@ function handleFileUpload(e: Event) {
 function selectScanSample(sample: ScanSample) {
   if (itemScan.isScanning) return;
   selectedFile.value = null;
-  itemScan.sample = sample;
+  itemScan.sampleId = sample.id;
   itemScan.uploadedOriginalDataUrl = null;
   resetScanResult();
   void startItemScan();
@@ -1005,11 +1003,14 @@ async function startItemScan() {
   itemScan.done = false;
   itemScan.pieces = [];
   itemScan.phase = 'bg';
+  visionStore.scanProgress.start('正在初始化 SegFormer 分割与 VLM 识别…');
 
   try {
     if (selectedFile.value) await scanUploadedPhoto(selectedFile.value);
-    else if (itemScan.sample) await scanSample(itemScan.sample);
+    else if (currentSample.value) await scanSample(currentSample.value);
+    await visionStore.scanProgress.finish();
   } catch (e: any) {
+    visionStore.scanProgress.fail();
     toast.show(e.message || '识别失败，请检查图片格式或 API Key 配置');
     itemScan.phase = 'idle';
   } finally {
@@ -1115,7 +1116,7 @@ async function saveSelectedPieces() {
         svgType: p.svgType,
         originalImageUrl: originalUrl || undefined,
         processedImageUrl: processedUrl || `svg://${p.svgType}`,
-        sourceType: itemScan.sample?.sourceType || 'photo',
+        sourceType: currentSample.value?.sourceType || 'photo',
         isManuallyCorrected: p.corrected,
         aiRawResult: p.aiRawResult || undefined,
       });
@@ -1129,6 +1130,7 @@ async function saveSelectedPieces() {
     }
   }
   savingItem.value = false;
+  visionStore.saveDraftToSession();
   if (ok > 0) {
     toast.show(
       `已添加 ${ok} 件到衣橱${failed ? `，${failed} 件失败` : ''}${imageFallbacks ? `（${imageFallbacks} 件图片上传失败，已用占位图）` : ''}`,
@@ -1154,27 +1156,22 @@ function toggleExpand(p: ScanPiece) {
 
 function restartScan() {
   selectedFile.value = null;
-  itemScan.sample = null;
+  itemScan.sampleId = null;
   itemScan.uploadedOriginalDataUrl = null;
   resetScanResult();
 }
 
 // ==================== 模式 B：穿搭灵感街拍拆解 ====================
 const inspFileInputRef = ref<HTMLInputElement | null>(null);
-const inspFile = ref<File | null>(null);
-const inspUploadedPreview = ref<string | null>(null);
+const inspirationState = visionStore.inspoState;
+if (!inspirationState.userQuery) {
+  inspirationState.userQuery = INSPIRATION_PRESETS[0].defaultQuery;
+}
+if (!inspirationState.budget || inspirationState.budget === 300) {
+  inspirationState.budget = Number(wardrobeStore.preference.budgetLimit) || 300;
+}
 
-const inspirationState = reactive({
-  presetIdx: 0,
-  activeHotspot: 0,
-  query: INSPIRATION_PRESETS[0].defaultQuery,
-  budget: Number(wardrobeStore.preference.budgetLimit) || 300,
-  isAnalyzing: false,
-  overallStyle: '韩系松弛通勤',
-  notice: '',
-  items: [] as InspirationItemMatch[],
-});
-
+const inspUploadedPreview = computed(() => inspirationState.previewUrl);
 const currentPreset = computed(() => INSPIRATION_PRESETS[inspirationState.presetIdx]);
 
 function triggerInspUpload() {
@@ -1189,10 +1186,10 @@ function handleInspFileUpload(e: Event) {
     toast.show('仅支持上传 JPG / PNG / WEBP 街拍图片');
     return;
   }
-  inspFile.value = file;
+  inspirationState.file = file;
   const reader = new FileReader();
   reader.onload = (ev) => {
-    inspUploadedPreview.value = String(ev.target?.result || '');
+    inspirationState.previewUrl = String(ev.target?.result || '');
   };
   reader.readAsDataURL(file);
   input.value = '';
@@ -1200,47 +1197,60 @@ function handleInspFileUpload(e: Event) {
 }
 
 function selectInspirationPreset(idx: number) {
-  inspFile.value = null;
-  inspUploadedPreview.value = null;
+  inspirationState.file = null;
+  inspirationState.previewUrl = null;
   inspirationState.presetIdx = idx;
   inspirationState.activeHotspot = 0;
-  inspirationState.query = INSPIRATION_PRESETS[idx].defaultQuery;
+  inspirationState.userQuery = INSPIRATION_PRESETS[idx].defaultQuery;
   runInspirationAnalysis();
 }
 
 async function runInspirationAnalysis() {
   inspirationState.isAnalyzing = true;
+  inspirationState.loaded = true;
+  visionStore.inspoProgress.start('正在解析街拍造型与单品类别…');
   try {
     const fd = new FormData();
-    if (inspFile.value) {
-      fd.append('file', inspFile.value);
+    if (inspirationState.file) {
+      fd.append('file', inspirationState.file);
     } else {
       fd.append('presetId', currentPreset.value.id);
     }
-    fd.append('userQuery', inspirationState.query || '');
+    fd.append('userQuery', inspirationState.userQuery || '');
     fd.append('budgetLimit', String(inspirationState.budget || 300));
     const res = await visionApi.analyzeInspiration(fd);
     inspirationState.overallStyle = res.overallStyle;
     inspirationState.items = res.items || [];
     inspirationState.notice = res.notice || '';
     inspirationState.activeHotspot = 0;
+    inspirationState.done = true;
+    await visionStore.inspoProgress.finish();
   } catch (e: any) {
+    visionStore.inspoProgress.fail();
     toast.show(e.message || '街拍灵感拆解失败');
   } finally {
     inspirationState.isAnalyzing = false;
   }
 }
 
-let inspirationLoaded = false;
 function ensureInspirationLoaded() {
-  if (inspirationLoaded) return;
-  inspirationLoaded = true;
+  if (inspirationState.loaded) return;
+  inspirationState.loaded = true;
   runInspirationAnalysis();
 }
 
 onMounted(() => {
+  syncRouteScanMode();
   if (scanMode.value === 'inspiration') ensureInspirationLoaded();
   preloadSegFormerSession();
+});
+
+onActivated(() => {
+  syncRouteScanMode();
+  if (scanMode.value === 'inspiration') ensureInspirationLoaded();
+  if (itemScan.pieces.some((p) => p.flatLayStatus === 'running')) {
+    void aiJobsStore.refreshJobs();
+  }
 });
 
 watch(scanMode, (m) => {
@@ -1383,15 +1393,15 @@ function sleep(ms: number) {
               class="max-w-full max-h-full object-contain"
             />
             <div
-              v-else-if="itemScan.sample"
+              v-else-if="currentSample"
               class="w-full px-6 flex items-center justify-center gap-3"
-              :aria-label="`示例：${itemScan.sample.shortLabel}`"
+              :aria-label="`示例：${currentSample.shortLabel}`"
             >
               <div
-                v-for="p in itemScan.sample.pieces"
+                v-for="p in currentSample.pieces"
                 :key="p.svgType"
                 class="aspect-square"
-                :class="itemScan.sample.pieces.length > 1 ? 'w-1/3' : 'w-3/5'"
+                :class="currentSample.pieces.length > 1 ? 'w-1/3' : 'w-3/5'"
               >
                 <GarmentSvg :type="p.svgType" :color="p.colorHex" class="w-full h-full" />
               </div>
@@ -1424,7 +1434,7 @@ function sleep(ms: number) {
               :disabled="itemScan.isScanning"
               class="px-3.5 py-1.5 rounded-full border text-[12px] font-medium transition disabled:opacity-50"
               :class="
-                itemScan.sample?.id === s.id
+                currentSample?.id === s.id
                   ? 'border-black bg-black text-white'
                   : 'border-black/[0.08] bg-white text-black hover:border-black/30'
               "
@@ -1512,6 +1522,40 @@ function sleep(ms: number) {
               {{ detailViewMode ? '简洁视图' : '详细视图' }}
             </button>
           </div>
+        </div>
+
+        <!-- Simulated Progress Bars & Draft Recovery Notice -->
+        <div
+          v-if="hasRestoredDraft && itemScan.pieces.length > 0 && !itemScan.isScanning"
+          class="mt-3 px-3.5 py-2.5 rounded-2xl bg-[#FAFAFA] border border-black/[0.08] flex items-center justify-between gap-3 text-[12px]"
+        >
+          <span class="text-black">已自动恢复上次未入库的识别草稿（切页或刷新不丢失）</span>
+          <button
+            type="button"
+            @click="restartScan"
+            class="shrink-0 px-2.5 py-1 rounded-full bg-white border border-black/15 hover:border-black text-black text-[11px] font-medium transition"
+          >
+            清空草稿
+          </button>
+        </div>
+
+        <div v-if="visionStore.scanProgress.active" class="mt-3">
+          <AltaProgressBar
+            :progress="visionStore.scanProgress.progress"
+            :label="visionStore.scanProgress.label"
+            :elapsed-sec="visionStore.scanProgress.elapsedSec"
+            variant="inline"
+          />
+        </div>
+
+        <div v-if="visionStore.flatLayProgress.active" class="mt-3">
+          <AltaProgressBar
+            :progress="visionStore.flatLayProgress.progress"
+            :label="visionStore.flatLayProgress.label"
+            :elapsed-sec="visionStore.flatLayProgress.elapsedSec"
+            sublabel="任务已入库后台队列，切换其他页面不中断，完成后自动替换单品卡图。"
+            variant="inline"
+          />
         </div>
 
         <!-- Select All / Delete Bar (Matches 2.mp4 00:19) -->
@@ -2056,7 +2100,7 @@ function sleep(ms: number) {
         <div class="bg-white rounded-3xl border border-black/[0.08] p-5 md:p-6">
           <h3 class="text-[16px] font-semibold text-black mb-3">拆解需求与预算</h3>
           <textarea
-            v-model="inspirationState.query"
+            v-model="inspirationState.userQuery"
             rows="2"
             aria-label="拆解需求"
             class="w-full px-4 py-3 rounded-2xl bg-[#FAFAFA] border border-black/[0.08] focus:border-black focus:bg-white outline-none text-[13.5px] text-black resize-none transition"
@@ -2090,11 +2134,20 @@ function sleep(ms: number) {
         </div>
 
         <div class="bg-white rounded-3xl border border-black/[0.08] p-5 md:p-6">
-          <div class="mb-4">
-            <h3 class="text-[16px] font-semibold text-black">拆解与衣橱比对</h3>
-            <p class="text-[12px] text-[#666666] mt-0.5">
-              {{ inspirationState.notice || `已识别 ${inspirationState.items.length} 件单品 · 仅检索 @${authStore.user?.username} 的个人衣橱` }}
-            </p>
+          <div class="mb-4 space-y-3">
+            <div>
+              <h3 class="text-[16px] font-semibold text-black">拆解与衣橱比对</h3>
+              <p class="text-[12px] text-[#666666] mt-0.5">
+                {{ inspirationState.notice || `已识别 ${inspirationState.items.length} 件单品 · 仅检索 @${authStore.user?.username} 的个人衣橱` }}
+              </p>
+            </div>
+            <AltaProgressBar
+              v-if="visionStore.inspoProgress.active"
+              :progress="visionStore.inspoProgress.progress"
+              :label="visionStore.inspoProgress.label"
+              :elapsed-sec="visionStore.inspoProgress.elapsedSec"
+              variant="inline"
+            />
           </div>
 
           <div class="space-y-3">

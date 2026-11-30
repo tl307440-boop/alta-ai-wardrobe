@@ -213,3 +213,22 @@ ALTER TABLE `user_ai_config` ADD COLUMN IF NOT EXISTS `vision_api_key_masked` VA
 ALTER TABLE `user_ai_config` ADD COLUMN IF NOT EXISTS `image_base_url` VARCHAR(500) DEFAULT NULL;
 ALTER TABLE `user_ai_config` ADD COLUMN IF NOT EXISTS `image_api_key_encrypted` TEXT DEFAULT NULL;
 ALTER TABLE `user_ai_config` ADD COLUMN IF NOT EXISTS `image_api_key_masked` VARCHAR(100) DEFAULT NULL;
+
+CREATE TABLE IF NOT EXISTS `ai_async_job` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `user_id` BIGINT NOT NULL,
+  `job_type` VARCHAR(40) NOT NULL,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'PROCESSING',
+  `title` VARCHAR(160) DEFAULT NULL,
+  `client_ref_key` VARCHAR(120) DEFAULT NULL,
+  `stage_label` VARCHAR(120) DEFAULT NULL,
+  `progress_hint` INT NOT NULL DEFAULT 10,
+  `result_json` TEXT DEFAULT NULL,
+  `error_message` VARCHAR(500) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_ai_job_user_created` (`user_id`, `created_at`),
+  KEY `idx_ai_job_user_type_status` (`user_id`, `job_type`, `status`),
+  CONSTRAINT `fk_ai_job_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE CASCADE
+);

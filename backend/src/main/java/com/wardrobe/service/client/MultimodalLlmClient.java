@@ -27,10 +27,12 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -49,8 +51,14 @@ public class MultimodalLlmClient {
     @Value("${app.ai.read-timeout-ms:30000}")
     private long readTimeoutMs;
 
+    @Value("${app.ai.vision-curation-timeout-ms:15000}")
+    private long visionCurationTimeoutMs;
+
     @Value("${app.ai.image-timeout-ms:90000}")
     private long imageTimeoutMs;
+
+    private final ConcurrentHashMap<String, Long> visionCurationCooldownUntil = new ConcurrentHashMap<>();
+    private static final long VISION_CURATION_COOLDOWN_MS = 180_000L;
 
     @Value("${app.vton.dashscope-base-url:https://dashscope.aliyuncs.com}")
     private String dashscopeBaseUrl;
@@ -589,7 +597,76 @@ public class MultimodalLlmClient {
                 4. 廓形重量平衡与叠穿物理合理性：下装宽松垂坠时上装简洁利落；厚重外搭里配极简内搭且不能穿帮或相互掩盖；
                 5. 轮换多样性：不偷懒只挑黑白灰基础款，主动结合图中特色单品打造质感造型；若衣橱已有合适外套则 missingItems 可为空数组 []。
                 """;
-        return callVisionForJson(creds, systemPrompt, stylistUserPrompt, contactSheetDataUri);
+        return callVisionCurationFast(creds, systemPrompt, stylistUserPrompt, contactSheetDataUri);
+    }
+
+    /**
+     * Single-call multi-plan batch curation: generates `count` (1..3) distinct outfits at once
+     * so frontend can instant-switch candidates on "换一换 / 换一套" without extra upstream latency.
+     */
+    public JsonNode curateOutfitBatch(AiConfigService.ResolvedAiCredentials creds,
+                                      String stylistUserPrompt,
+                                      int count) {
+        int safeCount = Math.max(1, Math.min(3, count));
+        String systemPrompt = """
+                你是高级杂志风私人 AI 造型师。请基于提供的实时天气、场景、用户偏好、锁定锚点及候选衣橱 JSON，一次性构思 %d 套互不重样、各有记忆点的全身搭配方案，仅返回合法 JSON，禁止输出 Markdown 围栏或多余说明：
+                {
+                  "plans": [
+                    {
+                      "themeTitle": "温柔通勤 · 轻松出门",
+                      "selectedItemIds": [2, 4, 7, 9],
+                      "missingItems": [
+                        {
+                          "category": "outerwear",
+                          "name": "米色短款双排扣风衣",
+                          "color": "燕麦",
+                          "colorHex": "#DFD3C3",
+                          "keywords": "米色 短款 风衣 通勤",
+                          "reason": "当前微凉天气建议外搭短款风衣提升层次与腰线"
+                        }
+                      ],
+                      "aiReasoning": "具体说明色彩呼应、温度适穿性与场景契合度（55~95字中文）",
+                      "matchScore": 96.0
+                    }
+                  ]
+                }
+                严格规则：
+                1. plans 数组必须尽量输出 %d 套不同搭配，尽可能轮换核心上装/下装/连衣裙/鞋包组合避免撞衫（若存在锁定锚点单品则每套均须保留该锚点）；
+                2. selectedItemIds 只能从候选衣橱的真实 id 中挑选，每个品类（outerwear / top / dress / bottom / shoes / bag / accessory）最多选 1 件；其中 dress（one_piece_dress=true）与 top、bottom 严格互斥；
+                3. 严格响应用户自然语言诉求与天气/场景约束，禁止风格冲突（如可爱萝莉禁暗黑哥特，职场通勤禁渔网黑丝）；若衣橱已有合适外套则 missingItems 可为空数组 []。
+                """.formatted(safeCount, safeCount);
+        return callTextForJson(creds, systemPrompt, stylistUserPrompt);
+    }
+
+    /**
+     * Visual Contact-Sheet batch curation: inspects candidate garments visually and returns `count` distinct plans
+     * with a fast single-attempt timeout + 3-min circuit breaker so slow vision relays never block UI.
+     */
+    public JsonNode curateOutfitBatchWithContactSheet(AiConfigService.ResolvedAiCredentials creds,
+                                                      String stylistUserPrompt,
+                                                      String contactSheetDataUri,
+                                                      int count) {
+        int safeCount = Math.max(1, Math.min(3, count));
+        String systemPrompt = """
+                你是高级杂志风私人多模态 AI 造型师。你将收到一张候选衣橱单品的【视觉联络表 Contact Sheet（#1..#N）】及元数据。
+                请先看图审视每件衣物的真实版型、面料肌理、印花图案与色彩深浅，一次性构思 %d 套互不撞衫的全身搭配方案，仅返回合法 JSON，禁止输出 Markdown 围栏或多余说明：
+                {
+                  "plans": [
+                    {
+                      "themeTitle": "温柔通勤 · 轻松出门",
+                      "selectedItemIds": [2, 4, 7, 9],
+                      "missingItems": [],
+                      "aiReasoning": "结合画面观察到的真实面料与色彩深浅，说明搭配亮点（60~100字中文）",
+                      "matchScore": 96.0
+                    }
+                  ]
+                }
+                严格规则：
+                1. plans 数组应返回 %d 套明显不同的造型组合，最大化轮换单品多样性（有锁定锚点时每套均须保留锚点）；
+                2. selectedItemIds 仅从真实 id 挑选，每品类最多 1 件；dress（one_piece_dress=true）与 top、bottom 严格互斥；
+                3. 严格遵循天气、场景与用户审美诉求，避免风格与色彩冲突。
+                """.formatted(safeCount, safeCount);
+        return callVisionCurationFast(creds, systemPrompt, stylistUserPrompt, contactSheetDataUri);
     }
 
     /**
@@ -1410,6 +1487,78 @@ public class MultimodalLlmClient {
         return executeWithJsonRetry(visionBaseUrl, visionApiKey, body);
     }
 
+    /**
+     * Fast single-attempt Vision curation with short timeout and 3-minute per-endpoint circuit breaker.
+     * Returns null when the vision endpoint timed out recently or fails cleanly so callers immediately
+     * fall back to the fast text stylist without stalling 60s.
+     */
+    private JsonNode callVisionCurationFast(AiConfigService.ResolvedAiCredentials creds,
+                                            String systemPrompt,
+                                            String userText,
+                                            String contactSheetDataUri) {
+        String visionBaseUrl = (creds.visionBaseUrl() != null && !creds.visionBaseUrl().isBlank())
+                ? creds.visionBaseUrl() : creds.baseUrl();
+        String visionApiKey = (creds.visionApiKey() != null && !creds.visionApiKey().isBlank())
+                ? creds.visionApiKey() : creds.apiKey();
+        String breakerKey = trimSlash(visionBaseUrl) + "|" + Objects.toString(creds.visionModel(), "");
+        Long cooldownUntil = visionCurationCooldownUntil.get(breakerKey);
+        long now = System.currentTimeMillis();
+        if (cooldownUntil != null && cooldownUntil > now) {
+            log.info("Vision curation in 3-min circuit-breaker cooldown for {}, falling back to text stylist",
+                    Objects.toString(creds.visionModel(), "vision"));
+            return null;
+        }
+
+        List<Map<String, Object>> userContent = new ArrayList<>();
+        userContent.add(Map.of("type", "text", "text", userText));
+        if (contactSheetDataUri != null && !contactSheetDataUri.isBlank()) {
+            userContent.add(Map.of("type", "image_url", "image_url", Map.of("url", contactSheetDataUri)));
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("model", creds.visionModel());
+        body.put("temperature", 0.25);
+        body.put("messages", List.of(
+                Map.of("role", "system", "content", systemPrompt),
+                Map.of("role", "user", "content", userContent)
+        ));
+        try {
+            String content = sendChatCompletion(visionBaseUrl, visionApiKey, body, visionCurationTimeoutMs);
+            String cleaned = extractJsonObject(content);
+            if (cleaned != null) {
+                visionCurationCooldownUntil.remove(breakerKey);
+                return objectMapper.readTree(cleaned);
+            }
+            log.warn("Vision curation returned non-JSON payload, falling back to text stylist");
+            return null;
+        } catch (Exception e) {
+            if (isTimeoutException(e)) {
+                visionCurationCooldownUntil.put(breakerKey, System.currentTimeMillis() + VISION_CURATION_COOLDOWN_MS);
+                log.warn("Vision curation timed out after {}ms for {}, activating 3-min circuit breaker: {}",
+                        visionCurationTimeoutMs, breakerKey, e.getMessage());
+            } else {
+                log.warn("Vision curation fast path failed ({}), falling back to text stylist", e.getMessage());
+            }
+            return null;
+        }
+    }
+
+    private static boolean isTimeoutException(Throwable e) {
+        Throwable cur = e;
+        int depth = 0;
+        while (cur != null && depth++ < 8) {
+            if (cur instanceof HttpTimeoutException || cur instanceof java.net.SocketTimeoutException) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null && (msg.toLowerCase(Locale.ROOT).contains("timed out")
+                    || msg.toLowerCase(Locale.ROOT).contains("timeout"))) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
     private JsonNode callTextForJson(AiConfigService.ResolvedAiCredentials creds, String systemPrompt, String userPrompt) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", creds.chatModel());
@@ -1434,6 +1583,9 @@ public class MultimodalLlmClient {
             } catch (Exception e) {
                 lastErr = e;
                 log.warn("LLM attempt {} failed: {}", attempt, e.getMessage());
+                if (isTimeoutException(e)) {
+                    break;
+                }
             }
         }
         throw new BusinessException(ErrorCode.AI_UPSTREAM_ERROR,

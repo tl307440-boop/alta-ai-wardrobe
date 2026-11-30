@@ -2,7 +2,9 @@ package com.wardrobe.controller;
 
 import com.wardrobe.common.Result;
 import com.wardrobe.model.dto.AiConfigDto;
+import com.wardrobe.model.dto.AiJobDto;
 import com.wardrobe.security.UserContextHolder;
+import com.wardrobe.service.AiAsyncJobService;
 import com.wardrobe.service.AiConfigService;
 import com.wardrobe.service.StorageService;
 import com.wardrobe.service.VisionRecognitionService;
@@ -22,6 +24,7 @@ public class AiConfigController {
     private final MultimodalLlmClient llmClient;
     private final StorageService storageService;
     private final VisionRecognitionService visionRecognitionService;
+    private final AiAsyncJobService aiAsyncJobService;
 
     @GetMapping
     public Result<AiConfigDto.ConfigVo> get() {
@@ -62,6 +65,13 @@ public class AiConfigController {
             @RequestBody(required = false) AiConfigDto.GenerateModelRequest req) {
         return Result.ok("专属棚拍试穿模特已生成并保存",
                 visionRecognitionService.generateCustomStudioModel(UserContextHolder.getUserId(), req));
+    }
+
+    @PostMapping("/custom-models/generate/jobs")
+    public Result<AiJobDto.JobVo> submitCustomModelJob(
+            @RequestBody(required = false) AiConfigDto.GenerateModelRequest req) {
+        return Result.ok("已提交后台专属模特生成任务",
+                aiAsyncJobService.submitCustomModelJob(UserContextHolder.getUserId(), req));
     }
 
     @DeleteMapping("/custom-models/{filename}")

@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { outfitApi, visionApi } from '@/api/modules';
+import { visionApi } from '@/api/modules';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
-import type { OutfitCritiqueResult, OutfitPlanVo } from '@/types';
+import { useSimulatedProgress } from '@/composables/useSimulatedProgress';
+import type { OutfitPlanVo } from '@/types';
 import AppIcon from '@/components/AppIcon.vue';
+import AltaProgressBar from '@/components/AltaProgressBar.vue';
 import GarmentVisual from '@/components/GarmentVisual.vue';
+
+defineOptions({ name: 'CalendarView' });
 
 const route = useRoute();
 const router = useRouter();
@@ -64,6 +68,10 @@ const selectedRecord = computed(
 );
 
 const noteDraft = ref('');
+const noteAutoSaveState = ref<'idle' | 'saving' | 'saved'>('idle');
+let noteAutoSaveTimer: number | null = null;
+let syncingNoteDraft = false;
+
 const photoReplaceInputRef = ref<HTMLInputElement | null>(null);
 const uploadingRecordPhoto = ref(false);
 const savingNotes = ref(false);
@@ -71,58 +79,85 @@ const savingRating = ref(false);
 const deletingPhoto = ref(false);
 const removingFavId = ref<number | null>(null);
 
-// AI Outfit Critique state for existing OOTD photo
-const critiquingOotd = ref(false);
-const ootdCritique = ref<{ historyId: number; result: OutfitCritiqueResult } | null>(null);
-
-// OOTD real-photo check-in form for dates without a record yet
-const checkinFileInputRef = ref<HTMLInputElement | null>(null);
-const checkin = reactive({
-  file: null as File | null,
-  previewUrl: '' as string,
-  themeTitle: '',
-  sceneTag: '日常实拍',
-  notes: '',
-  feedbackScore: 5,
-  selectedItemIds: [] as number[],
-  detecting: false,
-  submitting: false,
+// AI Outfit Critique state hosted in Pinia store so tab switches never drop results
+const critiquingOotd = computed(
+  () => !!selectedRecord.value && lookbookStore.critiquingHistoryId === selectedRecord.value.id
+);
+const ootdCritique = computed(() => {
+  const rec = selectedRecord.value;
+  if (!rec) return null;
+  const res = lookbookStore.critiqueByHistoryId[rec.id];
+  return res ? { historyId: rec.id, result: res } : null;
 });
+
+function clearOotdCritiqueForSelected() {
+  if (selectedRecord.value) {
+    delete lookbookStore.critiqueByHistoryId[selectedRecord.value.id];
+  }
+}
+
+// OOTD real-photo check-in form draft hosted in Pinia store
+const checkinFileInputRef = ref<HTMLInputElement | null>(null);
+const checkin = lookbookStore.ootdCheckinDraft;
+const resetCheckinDraft = lookbookStore.resetOotdCheckinDraft;
 
 const CHECKIN_SCENES = ['日常实拍', '职场通勤', '周末约会', '咖啡馆办公', '旅行出街'];
 
-function resetCheckinDraft() {
-  if (checkin.previewUrl) {
-    URL.revokeObjectURL(checkin.previewUrl);
+const detectProgress = useSimulatedProgress(
+  [
+    { at: 0, label: '正在识别照片中的服装品类与色调…' },
+    { at: 45, label: '正在比对个人衣橱单品匹配度…' },
+    { at: 80, label: '即将完成自动勾选…' },
+  ],
+  9000
+);
+
+function clearNoteAutoSaveTimer() {
+  if (noteAutoSaveTimer !== null) {
+    window.clearTimeout(noteAutoSaveTimer);
+    noteAutoSaveTimer = null;
   }
-  checkin.file = null;
-  checkin.previewUrl = '';
-  checkin.themeTitle = '';
-  checkin.sceneTag = '日常实拍';
-  checkin.notes = '';
-  checkin.feedbackScore = 5;
-  checkin.selectedItemIds = [];
-  checkin.detecting = false;
-  checkin.submitting = false;
 }
 
 onBeforeUnmount(() => {
-  if (checkin.previewUrl) URL.revokeObjectURL(checkin.previewUrl);
+  clearNoteAutoSaveTimer();
 });
 
 watch(
   selectedRecord,
   (rec) => {
+    clearNoteAutoSaveTimer();
+    syncingNoteDraft = true;
     noteDraft.value = rec?.notes || '';
-    if (!rec || (ootdCritique.value && ootdCritique.value.historyId !== rec.id)) {
-      ootdCritique.value = null;
-    }
+    noteAutoSaveState.value = 'idle';
+    window.setTimeout(() => {
+      syncingNoteDraft = false;
+    }, 0);
   },
   { immediate: true }
 );
 
-watch(selectedDate, () => {
-  resetCheckinDraft();
+watch(noteDraft, (next) => {
+  const rec = selectedRecord.value;
+  if (!rec || syncingNoteDraft) return;
+  if (next === (rec.notes || '')) return;
+  clearNoteAutoSaveTimer();
+  noteAutoSaveTimer = window.setTimeout(async () => {
+    if (!selectedRecord.value || selectedRecord.value.id !== rec.id) return;
+    noteAutoSaveState.value = 'saving';
+    try {
+      await lookbookStore.updateHistoryRecord(rec.id, { notes: next });
+      noteAutoSaveState.value = 'saved';
+    } catch {
+      noteAutoSaveState.value = 'idle';
+    }
+  }, 1200);
+});
+
+watch(selectedDate, (next, prev) => {
+  if (prev && next !== prev) {
+    resetCheckinDraft();
+  }
 });
 
 function selectDate(ds: string) {
@@ -164,9 +199,11 @@ async function setRating(star: number) {
 
 async function saveNotes() {
   if (!selectedRecord.value || savingNotes.value) return;
+  clearNoteAutoSaveTimer();
   savingNotes.value = true;
   try {
     await lookbookStore.updateHistoryRecord(selectedRecord.value.id, { notes: noteDraft.value });
+    noteAutoSaveState.value = 'saved';
     toast.show('个人穿搭心得笔记已保存');
   } catch (err: any) {
     toast.show(err?.message || '保存心得失败');
@@ -183,7 +220,7 @@ async function onReplaceHistoryPhoto(e: Event) {
   uploadingRecordPhoto.value = true;
   try {
     await lookbookStore.uploadHistoryPhoto(selectedRecord.value.id, file);
-    ootdCritique.value = null;
+    clearOotdCritiqueForSelected();
     toast.show('当日实拍 OOTD 照片已上传，已同步至实拍日历墙');
   } catch (err: any) {
     toast.show(err.message || '上传照片失败');
@@ -197,7 +234,7 @@ async function handleDeleteHistoryPhoto() {
   deletingPhoto.value = true;
   try {
     await lookbookStore.deleteHistoryPhoto(selectedRecord.value.id);
-    ootdCritique.value = null;
+    clearOotdCritiqueForSelected();
     toast.show('已移除当日实拍照片');
   } catch (err: any) {
     toast.show(err.message || '移除失败');
@@ -209,7 +246,6 @@ async function handleDeleteHistoryPhoto() {
 async function runOotdCritique() {
   const rec = selectedRecord.value;
   if (!rec || !rec.ootdPhotoUrl || critiquingOotd.value) return;
-  critiquingOotd.value = true;
   try {
     const resp = await fetch(rec.ootdPhotoUrl);
     if (!resp.ok) throw new Error('无法读取当日实拍照片');
@@ -224,12 +260,9 @@ async function runOotdCritique() {
     if (rec.itemIds?.length) fd.append('itemIds', JSON.stringify(rec.itemIds));
     fd.append('source', 'ootd_photo');
 
-    const res = await outfitApi.critique(fd);
-    ootdCritique.value = { historyId: rec.id, result: res };
+    await lookbookStore.runOotdCritique(rec.id, fd);
   } catch (err: any) {
     toast.show(err.message || 'AI 实拍体检失败');
-  } finally {
-    critiquingOotd.value = false;
   }
 }
 
@@ -252,11 +285,13 @@ function toggleCheckinItem(id: number) {
 async function autoDetectWornItems() {
   if (!checkin.file || checkin.detecting) return;
   checkin.detecting = true;
+  detectProgress.start('正在识别照片中所穿单品…');
   try {
     const fd = new FormData();
     fd.append('file', checkin.file);
     fd.append('sourceType', 'photo');
     const res = await visionApi.detectItems(fd);
+    await detectProgress.finish();
     if (!res.usedRealLlm || !res.items?.length) {
       toast.show(res.notice || '未配置多模态识别 Key，可直接点击下方衣橱单品快速勾选');
       return;
@@ -284,6 +319,7 @@ async function autoDetectWornItems() {
       toast.show('已识别出图中衣物，但衣橱中暂无高相似已有单品，可手动勾选');
     }
   } catch (err: any) {
+    detectProgress.fail();
     toast.show(err.message || 'AI 识别失败，可手动勾选今日所穿衣物');
   } finally {
     checkin.detecting = false;
@@ -607,6 +643,14 @@ function openLookInEngine(plan: OutfitPlanVo) {
           </button>
 
           <!-- Inline AI Real-Photo Critique Card -->
+          <AltaProgressBar
+            v-if="critiquingOotd"
+            :progress="lookbookStore.critiqueProgress.progress"
+            :label="lookbookStore.critiqueProgress.label"
+            :elapsed-sec="lookbookStore.critiqueProgress.elapsedSec"
+            variant="inline"
+          />
+
           <div
             v-if="ootdCritique && ootdCritique.historyId === selectedRecord.id"
             class="p-4 rounded-2xl bg-[#FAFAFA] border border-black/15 space-y-3"
@@ -626,7 +670,7 @@ function openLookInEngine(plan: OutfitPlanVo) {
               </div>
               <button
                 type="button"
-                @click="ootdCritique = null"
+                @click="clearOotdCritiqueForSelected"
                 class="w-6 h-6 rounded-full hover:bg-black/10 flex items-center justify-center text-[#555555]"
               >
                 <AppIcon name="x" :size="13" />
@@ -717,7 +761,16 @@ function openLookInEngine(plan: OutfitPlanVo) {
               rows="2"
               class="w-full px-3.5 py-2.5 rounded-2xl bg-[#FAFAFA] border border-black/[0.08] focus:border-black focus:bg-white outline-none text-[13px] resize-none"
             />
-            <div class="flex justify-end mt-2">
+            <div class="flex items-center justify-between gap-2 mt-2">
+              <span class="text-[11px] text-[#777777]">
+                {{
+                  noteAutoSaveState === 'saving'
+                    ? '心得自动保存中…'
+                    : noteAutoSaveState === 'saved'
+                      ? '心得已自动保存'
+                      : '停止输入 1.2s 自动保存'
+                }}
+              </span>
               <button
                 type="button"
                 @click="saveNotes"
@@ -777,6 +830,13 @@ function openLookInEngine(plan: OutfitPlanVo) {
               <AppIcon v-else name="sparkles" :size="13" />
               {{ checkin.detecting ? 'AI 正在识别你今天穿了哪几件...' : 'AI 自动识别图中所穿衣橱单品' }}
             </button>
+            <AltaProgressBar
+              v-if="checkin.detecting"
+              :progress="detectProgress.progress.value"
+              :label="detectProgress.label.value"
+              :elapsed-sec="detectProgress.elapsedSec.value"
+              variant="inline"
+            />
           </div>
 
           <button

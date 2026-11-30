@@ -1936,4 +1936,249 @@ class AiWardrobeIntegrationTest {
                 .andExpect(jsonPath("$.data.visualReport.pieces[?(@.slotKey=='accessory')].vtonStatus").value(org.hamcrest.Matchers.contains("missing")))
                 .andExpect(jsonPath("$.data.visualReport.pieces[?(@.slotKey=='accessory')].vtonStatusNote").isNotEmpty());
     }
+
+    private static byte[] createRealPngBytes(int w, int h) throws Exception {
+        java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(
+                w, h, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        java.awt.Graphics2D g = img.createGraphics();
+        try {
+            g.setColor(java.awt.Color.WHITE);
+            g.fillRect(0, 0, w, h);
+            g.setColor(new java.awt.Color(45, 45, 50));
+            g.fillRect(w / 4, h / 4, w / 2, h / 2);
+        } finally {
+            g.dispose();
+        }
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(img, "png", baos);
+        return baos.toByteArray();
+    }
+
+    @Test
+    void testRecommendBatchCandidatePoolAndDislikeFeedback() throws Exception {
+        String user1 = "batch_u1_" + System.currentTimeMillis();
+        MvcResult reg1 = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "username", user1,
+                                "password", "TestPass123!",
+                                "nickname", "BatchU1",
+                                "loadStarterPack", true
+                        ))))
+                .andExpect(status().isOk())
+                .andReturn();
+        String token1 = objectMapper.readTree(reg1.getResponse().getContentAsString())
+                .path("data").path("token").asText();
+
+        // Starter pack only seeds 1 item per category; add a few varied pieces so 2-3 distinct plans can be built
+        for (Map<String, Object> extra : List.of(
+                Map.of("name", "卡其短款风衣", "category", "outerwear", "color", "卡其", "colorHex", "#C8B59B",
+                        "seasons", List.of("春", "秋"), "styleTags", List.of("极简通勤")),
+                Map.of("name", "奶杏真丝衬衫", "category", "top", "color", "杏色", "colorHex", "#EFE6D8",
+                        "seasons", List.of("春", "秋"), "styleTags", List.of("轻熟通勤")),
+                Map.of("name", "炭黑垂感阔腿裤", "category", "bottom", "color", "炭黑", "colorHex", "#222222",
+                        "seasons", List.of("春", "秋", "冬"), "styleTags", List.of("Clean Fit")),
+                Map.of("name", "复古方头乐福鞋", "category", "shoes", "color", "深棕", "colorHex", "#4A2E20",
+                        "seasons", List.of("春", "秋"), "styleTags", List.of("美拉德"))
+        )) {
+            mockMvc.perform(post("/api/wardrobe/items")
+                            .header("Authorization", "Bearer " + token1)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(extra)))
+                    .andExpect(status().isOk());
+        }
+
+        MvcResult batchRes = mockMvc.perform(post("/api/outfit/recommend/batch")
+                        .header("Authorization", "Bearer " + token1)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "triggerType", "daily_weather",
+                                "weatherTemp", 20,
+                                "candidateCount", 3
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isArray())
+                .andReturn();
+        JsonNode plans = objectMapper.readTree(batchRes.getResponse().getContentAsString()).path("data");
+        assertThat(plans.size()).isBetween(2, 3);
+
+        java.util.Set<Long> planIds = new java.util.HashSet<>();
+        for (JsonNode p : plans) {
+            planIds.add(p.path("id").asLong());
+        }
+        assertThat(planIds).hasSize(plans.size());
+        long firstPlanId = plans.get(0).path("id").asLong();
+
+        mockMvc.perform(post("/api/outfit/plans/" + firstPlanId + "/dislike-feedback")
+                        .header("Authorization", "Bearer " + token1))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.message").value("已记录偏好反馈"));
+
+        String user2 = "batch_u2_" + System.currentTimeMillis();
+        MvcResult reg2 = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "username", user2,
+                                "password", "TestPass123!",
+                                "nickname", "BatchU2"
+                        ))))
+                .andExpect(status().isOk())
+                .andReturn();
+        String token2 = objectMapper.readTree(reg2.getResponse().getContentAsString())
+                .path("data").path("token").asText();
+
+        mockMvc.perform(post("/api/outfit/plans/" + firstPlanId + "/dislike-feedback")
+                        .header("Authorization", "Bearer " + token2))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value(40301));
+    }
+
+    @Test
+    void testAsyncAiJobsFlatLayCustomModelAndIdorIsolation() throws Exception {
+        long now = System.currentTimeMillis();
+        MvcResult regA = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "username", "job_userA_" + now,
+                                "password", "TestPass123!",
+                                "nickname", "JobUserA"
+                        ))))
+                .andExpect(status().isOk())
+                .andReturn();
+        String tokenA = objectMapper.readTree(regA.getResponse().getContentAsString())
+                .path("data").path("token").asText();
+
+        MvcResult regB = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "username", "job_userB_" + now,
+                                "password", "TestPass123!",
+                                "nickname", "JobUserB"
+                        ))))
+                .andExpect(status().isOk())
+                .andReturn();
+        String tokenB = objectMapper.readTree(regB.getResponse().getContentAsString())
+                .path("data").path("token").asText();
+
+        mockMvc.perform(put("/api/ai-config")
+                        .header("Authorization", "Bearer " + tokenA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "providerName", "dashscope",
+                                "baseUrl", "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                                "visionModel", "qwen-vl-max",
+                                "chatModel", "qwen-plus",
+                                "enabled", true,
+                                "vtonEnabled", true,
+                                "vtonProvider", "dashscope",
+                                "vtonModel", "qwen-image-2.1-pro",
+                                "vtonApiKey", "sk-async-test-key"
+                        ))))
+                .andExpect(status().isOk());
+
+        MockMultipartFile badFile = new MockMultipartFile(
+                "file", "bad.png", "image/png", "not-an-image".getBytes());
+        mockMvc.perform(multipart("/api/vision/reconstruct-flatlay/jobs")
+                        .file(badFile)
+                        .param("name", "坏图测试")
+                        .header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(40002));
+
+        byte[] realPng = createRealPngBytes(32, 32);
+        when(dashScopeVtonClient.runGarmentFlatLayExtraction(
+                anyString(), anyString(), anyList(), anyString(), anyString(), anyString()))
+                .thenReturn(new DashScopeVtonClient.VtonResult(
+                        realPng, "https://oss.example/flatlay.png", "flat-1", "qwen-image-2.1-pro"));
+        when(dashScopeVtonClient.generateStudioModelPortrait(
+                anyString(), anyString(), anyString()))
+                .thenReturn(new DashScopeVtonClient.VtonResult(
+                        realPng, "https://oss.example/model.png", "model-1", "qwen-image-2.1-pro"));
+
+        MockMultipartFile validPngFile = new MockMultipartFile(
+                "file", "blazer.png", "image/png", realPng);
+        MvcResult submitFlat = mockMvc.perform(multipart("/api/vision/reconstruct-flatlay/jobs")
+                        .file(validPngFile)
+                        .param("name", "极简西装外套")
+                        .param("category", "outerwear")
+                        .param("clientRefKey", "piece-test-1")
+                        .param("removeWhiteBg", "true")
+                        .header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.id").isNumber())
+                .andExpect(jsonPath("$.data.clientRefKey").value("piece-test-1"))
+                .andReturn();
+        long flatJobId = objectMapper.readTree(submitFlat.getResponse().getContentAsString())
+                .path("data").path("id").asLong();
+
+        JsonNode flatPolled = null;
+        for (int i = 0; i < 50; i++) {
+            MvcResult poll = mockMvc.perform(get("/api/ai-jobs/" + flatJobId)
+                            .header("Authorization", "Bearer " + tokenA))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            flatPolled = objectMapper.readTree(poll.getResponse().getContentAsString()).path("data");
+            String st = flatPolled.path("status").asText();
+            if ("SUCCEEDED".equals(st) || "FAILED".equals(st)) {
+                break;
+            }
+            Thread.sleep(100);
+        }
+        assertThat(flatPolled).isNotNull();
+        assertThat(flatPolled.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(flatPolled.path("result").path("studioImageUrl").asText()).isNotBlank();
+
+        MvcResult submitModel = mockMvc.perform(post("/api/ai-config/custom-models/generate/jobs")
+                        .header("Authorization", "Bearer " + tokenA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("archetype", "sweet_pure"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.id").isNumber())
+                .andReturn();
+        long modelJobId = objectMapper.readTree(submitModel.getResponse().getContentAsString())
+                .path("data").path("id").asLong();
+
+        JsonNode modelPolled = null;
+        for (int i = 0; i < 50; i++) {
+            MvcResult poll = mockMvc.perform(get("/api/ai-jobs/" + modelJobId)
+                            .header("Authorization", "Bearer " + tokenA))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            modelPolled = objectMapper.readTree(poll.getResponse().getContentAsString()).path("data");
+            String st = modelPolled.path("status").asText();
+            if ("SUCCEEDED".equals(st) || "FAILED".equals(st)) {
+                break;
+            }
+            Thread.sleep(100);
+        }
+        assertThat(modelPolled).isNotNull();
+        assertThat(modelPolled.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(modelPolled.path("result").path("filename").asText()).isNotBlank();
+
+        MvcResult listRes = mockMvc.perform(get("/api/ai-jobs")
+                        .header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode listArr = objectMapper.readTree(listRes.getResponse().getContentAsString()).path("data");
+        java.util.Set<Long> listedIds = new java.util.HashSet<>();
+        for (JsonNode n : listArr) {
+            listedIds.add(n.path("id").asLong());
+        }
+        assertThat(listedIds).contains(flatJobId, modelJobId);
+
+        mockMvc.perform(get("/api/ai-jobs/" + flatJobId)
+                        .header("Authorization", "Bearer " + tokenB))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value(40301));
+
+        mockMvc.perform(delete("/api/ai-jobs/" + flatJobId)
+                        .header("Authorization", "Bearer " + tokenB))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value(40301));
+
+        mockMvc.perform(delete("/api/ai-jobs/" + flatJobId)
+                        .header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isOk());
+    }
 }

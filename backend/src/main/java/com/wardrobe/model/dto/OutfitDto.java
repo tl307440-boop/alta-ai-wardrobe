@@ -32,6 +32,8 @@ public class OutfitDto {
         private Boolean reviveIdle;
         /** Optional item IDs to penalize/avoid (used by dislike-and-replace) */
         private List<Long> excludeItemIds;
+        /** Optional candidate batch size (1..3) used by /outfit/recommend/batch */
+        private Integer candidateCount;
     }
 
     @Data

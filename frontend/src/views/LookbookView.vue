@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+defineOptions({ name: 'LookbookView' });
+import { computed, onActivated, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
@@ -14,6 +15,7 @@ import {
 } from '@/utils/constants';
 import type { CollageNode } from '@/types';
 import AppIcon from '@/components/AppIcon.vue';
+import AltaProgressBar from '@/components/AltaProgressBar.vue';
 import GarmentVisual from '@/components/GarmentVisual.vue';
 import FlatLayCollageCanvas from '@/components/FlatLayCollageCanvas.vue';
 import TryOnPreviewPanel from '@/components/TryOnPreviewPanel.vue';
@@ -38,7 +40,6 @@ function resolveInitialMode(): 'grid' | 'collage' | 'tryon' {
   return 'collage';
 }
 
-const refineInput = ref('');
 const canvasMode = ref<'grid' | 'collage' | 'tryon'>(resolveInitialMode());
 const sideTab = ref<'pieces' | 'shop'>('pieces');
 const settingsOpen = ref(false);
@@ -101,14 +102,37 @@ watch(
   }
 );
 
-onMounted(async () => {
+async function syncFromRouteQuery() {
   const qPlanId = Number(route.query.planId);
   if (qPlanId > 0 && lookbookStore.currentPlan?.id !== qPlanId) {
     await lookbookStore.restorePlanById(qPlanId);
   }
+  const qMode = String(route.query.mode || '');
+  if (qMode === 'grid' || qMode === 'collage' || qMode === 'tryon') {
+    canvasMode.value = qMode;
+  }
+}
+
+watch(
+  () => route.query.planId,
+  () => {
+    void syncFromRouteQuery();
+  }
+);
+
+onMounted(async () => {
+  await syncFromRouteQuery();
   await lookbookStore.refreshTryOnJobs();
   if (lookbookStore.activeTryOnJobs.length > 0 && !route.query.mode) {
     canvasMode.value = 'tryon';
+  }
+  syncLookbookUrl(canvasMode.value, lookbookStore.currentPlan?.id);
+});
+
+onActivated(async () => {
+  await syncFromRouteQuery();
+  if (lookbookStore.activeTryOnJobs.length > 0) {
+    await lookbookStore.refreshTryOnJobs();
   }
   syncLookbookUrl(canvasMode.value, lookbookStore.currentPlan?.id);
 });
@@ -317,13 +341,17 @@ async function handleAddPlanItem(itemId: number, itemName: string) {
   }
 }
 
-async function handleSaveCollageLayout(nodes: CollageNode[]) {
+async function handleSaveCollageLayout(nodes: CollageNode[], silent = false) {
   savingLayout.value = true;
   try {
     await lookbookStore.saveCollageLayout(nodes);
-    toast.show('画板排版已保存');
+    if (!silent) {
+      toast.show('画板排版已保存');
+    }
   } catch (e: any) {
-    toast.show(e?.message || '保存排版失败');
+    if (!silent) {
+      toast.show(e?.message || '保存排版失败');
+    }
   } finally {
     savingLayout.value = false;
   }
@@ -333,7 +361,7 @@ async function applyRefinement(text: string) {
   const cmd = (text || '').trim();
   if (!cmd || lookbookStore.loading || activeRefineCmd.value) return;
   activeRefineCmd.value = cmd;
-  refineInput.value = '';
+  lookbookStore.refineInput = '';
   toast.show(`正在微调：「${cmd}」…`);
   if (cmd.includes('200') && cmd.includes('预算')) {
     lookbookStore.budget = 200;
@@ -694,7 +722,14 @@ async function handleRecordToday() {
         </div>
 
         <!-- Stage Body (Zero nested gray wrapper boxes!) -->
-        <div class="p-3.5 sm:p-4">
+        <div class="p-3.5 sm:p-4 space-y-3">
+          <AltaProgressBar
+            v-if="lookbookStore.generatingStage.active"
+            :progress="lookbookStore.generatingStage.progress"
+            :label="lookbookStore.generatingStage.label"
+            :elapsed-sec="lookbookStore.generatingStage.elapsedSec"
+            variant="inline"
+          />
           <FlatLayCollageCanvas
             v-if="canvasMode === 'collage'"
             :plan="lookbookStore.currentPlan"
@@ -794,6 +829,13 @@ async function handleRecordToday() {
             </div>
           </div>
           <div class="flex items-center gap-2 shrink-0">
+            <span
+              v-if="lookbookStore.candidateQueue.length > 0"
+              class="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full bg-[#F5F5F5] text-[11px] font-mono text-[#555555]"
+              title="已为你预备多套去重候选方案，点右侧换一套可秒切"
+            >
+              还有 {{ lookbookStore.candidateQueue.length }} 套秒切
+            </span>
             <button
               type="button"
               @click="handleDislikePlan"
@@ -1037,8 +1079,8 @@ async function handleRecordToday() {
             </div>
             <div class="flex gap-1.5">
               <input
-                v-model="refineInput"
-                @keyup.enter="applyRefinement(refineInput)"
+                v-model="lookbookStore.refineInput"
+                @keyup.enter="applyRefinement(lookbookStore.refineInput)"
                 :disabled="lookbookStore.loading || activeRefineCmd !== null"
                 type="text"
                 placeholder="一句话微调，如：换双更休闲的鞋…"
@@ -1046,8 +1088,8 @@ async function handleRecordToday() {
               />
               <button
                 type="button"
-                @click="applyRefinement(refineInput)"
-                :disabled="lookbookStore.loading || activeRefineCmd !== null || !refineInput.trim()"
+                @click="applyRefinement(lookbookStore.refineInput)"
+                :disabled="lookbookStore.loading || activeRefineCmd !== null || !lookbookStore.refineInput.trim()"
                 class="px-4 py-2 rounded-full bg-black hover:bg-[#262626] text-white text-[12px] font-medium transition shrink-0 inline-flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <AppIcon v-if="lookbookStore.loading || activeRefineCmd !== null" name="loader" :size="13" class="animate-spin" />

@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '@/stores/auth';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
+import { useAiJobsStore } from '@/stores/aiJobs';
 import { useToastStore } from '@/stores/toast';
+import { computeAsymptoticProgress } from '@/composables/useSimulatedProgress';
 import AppIcon from '@/components/AppIcon.vue';
+import AltaProgressBar from '@/components/AltaProgressBar.vue';
 import ItemDetailDrawer from '@/components/ItemDetailDrawer.vue';
 import ProductModal from '@/components/ProductModal.vue';
 
@@ -14,12 +17,19 @@ const router = useRouter();
 const authStore = useAuthStore();
 const wardrobeStore = useWardrobeStore();
 const lookbookStore = useLookbookStore();
+const aiJobsStore = useAiJobsStore();
 const toast = useToastStore();
 
 const ready = ref(false);
 const createSheetOpen = ref(false);
+const tasksMenuOpen = ref(false);
+const nowTick = ref(Date.now());
+let tickTimer: number | null = null;
 
 onMounted(async () => {
+  tickTimer = window.setInterval(() => {
+    nowTick.value = Date.now();
+  }, 1000);
   try {
     if (!authStore.user) {
       await authStore.fetchMe();
@@ -29,11 +39,77 @@ onMounted(async () => {
       return;
     }
     await wardrobeStore.bootstrap();
-    await lookbookStore.bootstrap();
+    await Promise.all([lookbookStore.bootstrap(), aiJobsStore.bootstrap()]);
   } finally {
     ready.value = true;
   }
 });
+
+onUnmounted(() => {
+  if (tickTimer !== null) {
+    window.clearInterval(tickTimer);
+    tickTimer = null;
+  }
+});
+
+interface HeaderBgTask {
+  key: string;
+  label: string;
+  shortTitle: string;
+  progress: number;
+  elapsedSec: number;
+  to: { path: string; query?: Record<string, string> };
+}
+
+const headerTasks = computed<HeaderBgTask[]>(() => {
+  const now = nowTick.value;
+  const list: HeaderBgTask[] = [];
+  for (const job of lookbookStore.activeTryOnJobs) {
+    const started = job.createdAt ? new Date(job.createdAt).getTime() : now;
+    const elapsedMs = Number.isNaN(started) ? 0 : Math.max(0, now - started);
+    const p = computeAsymptoticProgress(elapsedMs, 38000, 8);
+    list.push({
+      key: `tryon-${job.id}`,
+      shortTitle: 'AI 试穿生成中',
+      label: job.planThemeTitle ? `AI 试穿 · ${job.planThemeTitle}` : 'AI 试穿渲染中…',
+      progress: p,
+      elapsedSec: Math.floor(elapsedMs / 1000),
+      to: { path: '/lookbook', query: { mode: 'tryon', planId: String(job.planId) } },
+    });
+  }
+  for (const job of aiJobsStore.activeJobs) {
+    const started = job.createdAt ? new Date(job.createdAt).getTime() : now;
+    const elapsedMs = Number.isNaN(started) ? 0 : Math.max(0, now - started);
+    const expected = job.jobType === 'CUSTOM_MODEL_GEN' ? 28000 : 22000;
+    const p = Math.max(job.progressHint || 10, computeAsymptoticProgress(elapsedMs, expected, 10));
+    const isModel = job.jobType === 'CUSTOM_MODEL_GEN';
+    list.push({
+      key: `aijob-${job.id}`,
+      shortTitle: isModel ? 'AI 捏模特中' : '棚拍重建中',
+      label: job.stageLabel || job.title || (isModel ? '正在生成专属模特…' : 'AI 棚拍平铺重建中…'),
+      progress: p,
+      elapsedSec: Math.floor(elapsedMs / 1000),
+      to: isModel
+        ? { path: '/lookbook', query: { mode: 'tryon' } }
+        : { path: '/scan', query: { mode: 'item' } },
+    });
+  }
+  return list;
+});
+
+function handleHeaderTasksClick() {
+  if (headerTasks.value.length === 1) {
+    tasksMenuOpen.value = false;
+    void router.push(headerTasks.value[0].to);
+  } else if (headerTasks.value.length > 1) {
+    tasksMenuOpen.value = !tasksMenuOpen.value;
+  }
+}
+
+function jumpToTask(task: HeaderBgTask) {
+  tasksMenuOpen.value = false;
+  void router.push(task.to);
+}
 
 const dockItems = [
   { name: 'dashboard', path: '/', label: '首页', icon: 'home' },
@@ -123,17 +199,47 @@ function goQuickAction(path: string, query?: Record<string, string>) {
           </span>
         </div>
 
-        <!-- Right: Active Try-On Pill + Weather Capsule -->
-        <div class="flex items-center gap-2 shrink-0">
-          <button
-            v-if="lookbookStore.activeTryOnJobs.length > 0 && route.name !== 'lookbook'"
-            type="button"
-            @click="router.push({ path: '/lookbook', query: { mode: 'tryon', planId: String(lookbookStore.activeTryOnJobs[0].planId) } })"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black text-white text-[11.5px] font-medium hover:bg-[#262626] transition"
-          >
-            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-            <span>AI 试穿生成中</span>
-          </button>
+        <!-- Right: Unified Active AI Tasks Pill + Weather Capsule -->
+        <div class="relative flex items-center gap-2 shrink-0">
+          <div v-if="headerTasks.length > 0" class="relative">
+            <button
+              type="button"
+              @click="handleHeaderTasksClick"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black text-white text-[11.5px] font-medium hover:bg-[#262626] transition"
+            >
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              <span v-if="headerTasks.length === 1">
+                {{ headerTasks[0].shortTitle }} <span class="font-mono ml-0.5">{{ headerTasks[0].progress }}%</span>
+              </span>
+              <span v-else>
+                <span class="font-mono">{{ headerTasks.length }}</span> 项 AI 任务进行中
+              </span>
+            </button>
+
+            <div
+              v-if="tasksMenuOpen && headerTasks.length > 1"
+              class="absolute right-0 mt-2 w-72 rounded-2xl bg-white border border-black/[0.1] shadow-xl p-3 space-y-2 z-50"
+            >
+              <div class="flex items-center justify-between text-[11px] text-[#666666] px-1">
+                <span>后台进行中任务（切页不中断）</span>
+                <button type="button" @click="tasksMenuOpen = false" class="text-black hover:underline">收起</button>
+              </div>
+              <button
+                v-for="task in headerTasks"
+                :key="task.key"
+                type="button"
+                @click="jumpToTask(task)"
+                class="w-full text-left rounded-xl p-2 hover:bg-[#F5F5F5] transition"
+              >
+                <AltaProgressBar
+                  :progress="task.progress"
+                  :label="task.label"
+                  :elapsed-sec="task.elapsedSec"
+                  variant="compact"
+                />
+              </button>
+            </div>
+          </div>
 
           <button
             @click="handleCycleWeather"
@@ -160,7 +266,11 @@ function goQuickAction(path: string, query?: Record<string, string>) {
         <div class="w-8 h-8 rounded-full border-2 border-black border-t-transparent animate-spin" />
         <p class="text-[13px] tracking-wide">正在加载私人数字衣橱...</p>
       </div>
-      <router-view v-else />
+      <router-view v-else v-slot="{ Component }">
+        <KeepAlive :include="['LookbookView', 'VisionStudioView', 'CalendarView', 'WardrobeView']">
+          <component :is="Component" />
+        </KeepAlive>
+      </router-view>
     </main>
 
     <!-- Alta Liquid Glass Floating Bottom Dock (Unified Desktop & Mobile) -->

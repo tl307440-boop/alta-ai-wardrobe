@@ -566,3 +566,17 @@ export interface InspoLikeToggle {
   liked: boolean;
   likesCount: number;
 }
+
+export interface AiAsyncJob<T = any> {
+  id: number;
+  jobType: 'FLATLAY_RECONSTRUCT' | 'CUSTOM_MODEL_GEN' | string;
+  status: 'QUEUED' | 'PROCESSING' | 'SUCCEEDED' | 'FAILED';
+  title?: string | null;
+  clientRefKey?: string | null;
+  stageLabel?: string | null;
+  progressHint?: number;
+  result?: T | null;
+  errorMessage?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
