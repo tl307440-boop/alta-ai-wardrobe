@@ -12,6 +12,7 @@ import {
   extractGarmentBySemanticMask,
   parseClothesSemanticMap,
   planGarmentsFromSemanticMap,
+  preloadSegFormerSession,
   type ParsedClothesMap,
 } from '@/utils/segformer';
 import {
@@ -94,7 +95,12 @@ interface ScanPiece {
   bbox: BoundingBox | null;
   cutoutFile: File | null;
   cutoutStatus: 'none' | 'pending' | 'running' | 'done' | 'failed';
-  cutoutEngine: 'segformer' | 'general' | 'manual' | 'none';
+  cutoutEngine: 'segformer' | 'general' | 'manual' | 'ai_flatlay' | 'none';
+  flatLayStatus: 'idle' | 'running' | 'done' | 'failed';
+  flatLayStudioUrl: string | null;
+  flatLayWhiteBgUrl: string | null;
+  cutoutBackupUrl: string | null;
+  activeVisualSource: 'cutout' | 'flatlay';
 }
 
 const SAMPLES: ScanSample[] = [
@@ -133,7 +139,18 @@ const fileInputRef = ref<HTMLInputElement | null>(null);
 const selectedFile = ref<File | null>(null);
 const savingItem = ref(false);
 const cutoutEngineMode = ref<CutoutEngineMode>('auto');
+const autoFlatLayEnabled = ref(false);
+const batchFlatLayRunning = ref(false);
 const detailViewMode = ref(false);
+
+const flatLayApiReady = computed(() => {
+  const cfg = wardrobeStore.aiConfig;
+  const vtonOk = Boolean(cfg.vtonEnabled && (cfg.hasVtonApiKey || cfg.vtonKeyReusesMain));
+  const imgOk = Boolean(
+    cfg.imageReady ?? (cfg.enabled && !cfg.imageUnsupportedOnMain && (cfg.hasImageApiKey || cfg.hasApiKey))
+  );
+  return vtonOk || imgOk;
+});
 
 const CUTOUT_ENGINE_OPTIONS: Array<{ key: CutoutEngineMode; label: string; hint: string }> = [
   { key: 'auto', label: '自动', hint: '人像/截图优先本地 SegFormer 自动拆衣抠图，平铺单品走通用抠图' },
@@ -207,6 +224,11 @@ function makePiece(partial: Partial<ScanPiece> & Pick<ScanPiece, 'name' | 'categ
     cutoutFile: null,
     cutoutStatus: 'none',
     cutoutEngine: 'none',
+    flatLayStatus: 'idle',
+    flatLayStudioUrl: null,
+    flatLayWhiteBgUrl: null,
+    cutoutBackupUrl: null,
+    activeVisualSource: 'cutout',
     ...partial,
   };
 }
@@ -388,8 +410,15 @@ async function switchCutoutEngine(mode: CutoutEngineMode) {
 
 function openMaskEditorForPiece(p: ScanPiece) {
   if (p.saved) return;
-  const orig = p.cropDataUrl || itemScan.uploadedOriginalDataUrl || p.originalImageUrl;
-  const cut = p.processedImageUrl.startsWith('svg://') ? orig : p.processedImageUrl;
+  const isFlatLay = p.activeVisualSource === 'flatlay' && !!p.flatLayStudioUrl;
+  const orig = isFlatLay
+    ? p.flatLayWhiteBgUrl || p.flatLayStudioUrl || ''
+    : p.cropDataUrl || itemScan.uploadedOriginalDataUrl || p.originalImageUrl;
+  const cut = isFlatLay
+    ? p.flatLayStudioUrl || orig
+    : p.processedImageUrl.startsWith('svg://')
+      ? orig
+      : p.processedImageUrl;
   if (!orig && !cut) {
     toast.show('当前示例图不支持画笔精修，请上传实物照片');
     return;
@@ -412,6 +441,11 @@ function handleMaskEditorApply(payload: { file: File; dataUrl: string }) {
     p.processedImageUrl = payload.dataUrl;
     p.cutoutStatus = 'done';
     p.cutoutEngine = 'manual';
+    p.activeVisualSource = 'cutout';
+    p.flatLayStatus = 'idle';
+    p.flatLayStudioUrl = null;
+    p.flatLayWhiteBgUrl = null;
+    p.cutoutBackupUrl = payload.dataUrl;
     p.corrected = true;
     if (itemScan.pieces.length === 1) {
       itemScan.uploadedCutoutDataUrl = payload.dataUrl;
@@ -420,6 +454,121 @@ function handleMaskEditorApply(payload: { file: File; dataUrl: string }) {
     toast.show(`已应用「${p.name}」手动精修抠图`);
   }
   maskEditor.open = false;
+}
+
+function toggleFlatLayVisualSource(p: ScanPiece, target: 'flatlay' | 'cutout') {
+  if (p.saved || p.flatLayStatus !== 'done' || !p.flatLayStudioUrl) return;
+  if (target === 'flatlay') {
+    if (!p.cutoutBackupUrl && !p.processedImageUrl.startsWith('/uploads/')) {
+      p.cutoutBackupUrl = p.processedImageUrl;
+    }
+    p.processedImageUrl = p.flatLayStudioUrl;
+    p.activeVisualSource = 'flatlay';
+    p.cutoutEngine = 'ai_flatlay';
+  } else if (p.cutoutBackupUrl) {
+    p.processedImageUrl = p.cutoutBackupUrl;
+    p.activeVisualSource = 'cutout';
+    p.cutoutEngine = p.cutoutFile ? 'segformer' : 'none';
+  }
+  if (itemScan.pieces.length === 1 && !p.processedImageUrl.startsWith('svg://')) {
+    itemScan.uploadedCutoutDataUrl = p.processedImageUrl;
+    itemScan.viewMode = 'cutout';
+  }
+}
+
+async function reconstructPieceFlatLay(p: ScanPiece, runId = scanRunId, silent = false, force = false) {
+  if (p.saved || !selectedFile.value) return;
+  if (!flatLayApiReady.value) {
+    if (!silent) {
+      toast.show('尚未配置云端生图或百炼多图编辑模型，请先配置后使用棚拍重建', '去配置', () =>
+        router.push({ path: '/profile', query: { tab: 'settings', panel: 'ai' } })
+      );
+    }
+    return;
+  }
+  if (p.flatLayStatus === 'running') return;
+  if (!force && p.flatLayStatus === 'done') return;
+
+  if (!p.cutoutBackupUrl || p.activeVisualSource !== 'flatlay') {
+    p.cutoutBackupUrl = p.processedImageUrl;
+  }
+  p.flatLayStatus = 'running';
+  try {
+    await waitForPieceCutout(p);
+    if (runId !== scanRunId) return;
+    const fd = new FormData();
+    fd.append('file', selectedFile.value);
+    if (p.cutoutFile) fd.append('cutoutFile', p.cutoutFile);
+    if (p.cropFile) fd.append('cropFile', p.cropFile);
+    fd.append('name', p.name || '服装单品');
+    fd.append('category', p.category || 'top');
+    if (p.color) fd.append('color', p.color);
+    if (p.material) fd.append('material', p.material);
+    if (p.styleTags?.length) fd.append('styleTags', p.styleTags.join('、'));
+    fd.append('removeWhiteBg', 'true');
+
+    const res = await visionApi.reconstructFlatLay(fd);
+    if (runId !== scanRunId) return;
+    p.flatLayStudioUrl = res.studioImageUrl;
+    p.flatLayWhiteBgUrl = res.whiteBgImageUrl;
+    p.processedImageUrl = res.studioImageUrl;
+    p.activeVisualSource = 'flatlay';
+    p.flatLayStatus = 'done';
+    p.cutoutEngine = 'ai_flatlay';
+    if (itemScan.pieces.length === 1) {
+      itemScan.uploadedCutoutDataUrl = res.studioImageUrl;
+      itemScan.viewMode = 'cutout';
+    }
+    if (!silent) {
+      toast.show(`「${p.name}」已重建为平整棚拍图`);
+    }
+  } catch (e: any) {
+    if (runId !== scanRunId) return;
+    p.flatLayStatus = 'failed';
+    if (!silent) {
+      toast.show(e?.message || `「${p.name}」棚拍图生成失败`);
+    }
+  }
+}
+
+async function runBatchFlatLayReconstruct(runId = scanRunId) {
+  if (!selectedFile.value || batchFlatLayRunning.value) return;
+  if (!flatLayApiReady.value) {
+    toast.show('尚未配置云端生图或百炼多图编辑模型，请先配置后使用棚拍重建', '去配置', () =>
+      router.push({ path: '/profile', query: { tab: 'settings', panel: 'ai' } })
+    );
+    return;
+  }
+  const targets = selectablePieces.value.filter(
+    (p) => !p.saved && p.flatLayStatus !== 'running' && p.flatLayStatus !== 'done'
+  );
+  if (!targets.length) return;
+  batchFlatLayRunning.value = true;
+  try {
+    await Promise.all(targets.map((p) => reconstructPieceFlatLay(p, runId, true)));
+    if (runId === scanRunId) {
+      const doneCount = targets.filter((p) => p.flatLayStatus === 'done').length;
+      if (doneCount > 0) {
+        toast.show(`已完成 ${doneCount} 件单品的 AI 平整棚拍重建`);
+      } else {
+        toast.show('棚拍重建未返回有效图片，已保留本地抠图');
+      }
+    }
+  } finally {
+    if (runId === scanRunId) {
+      batchFlatLayRunning.value = false;
+    }
+  }
+}
+
+function toggleAutoFlatLay() {
+  if (!autoFlatLayEnabled.value && !flatLayApiReady.value) {
+    toast.show('请先配置百炼 VTON 或通用生图模型后再开启自动棚拍重建', '去配置', () =>
+      router.push({ path: '/profile', query: { tab: 'settings', panel: 'ai' } })
+    );
+    return;
+  }
+  autoFlatLayEnabled.value = !autoFlatLayEnabled.value;
 }
 
 async function waitForPieceCutout(p: ScanPiece) {
@@ -556,7 +705,7 @@ async function scanUploadedPhoto(file: File) {
   try {
     if (cutoutEngineMode.value !== 'general') {
       try {
-        parsed = await parseClothesSemanticMap(file, 45000);
+        parsed = await parseClothesSemanticMap(file, 90000);
       } catch {
         parsed = null;
       }
@@ -730,6 +879,9 @@ async function scanUploadedPhoto(file: File) {
           }
           itemScan.phase = 'done';
           itemScan.done = true;
+          if (autoFlatLayEnabled.value && flatLayApiReady.value) {
+            void runBatchFlatLayReconstruct(runId);
+          }
           return;
         }
       }
@@ -768,7 +920,11 @@ async function scanUploadedPhoto(file: File) {
       itemScan.pieces = pieces;
       itemScan.phase = 'done';
       itemScan.done = true;
-      void runPieceCutouts(runId, file);
+      void runPieceCutouts(runId, file).then(() => {
+        if (runId === scanRunId && autoFlatLayEnabled.value && flatLayApiReady.value) {
+          void runBatchFlatLayReconstruct(runId);
+        }
+      });
       return;
     }
   }
@@ -810,6 +966,9 @@ async function scanUploadedPhoto(file: File) {
   itemScan.phase = 'done';
   itemScan.done = true;
   itemScan.viewMode = result.cutoutFallback || !cutoutRes.cutoutDataUrl ? 'original' : 'cutout';
+  if (autoFlatLayEnabled.value && flatLayApiReady.value && itemScan.pieces[0]) {
+    void reconstructPieceFlatLay(itemScan.pieces[0], runId, true);
+  }
 }
 
 async function scanSample(sample: ScanSample) {
@@ -922,7 +1081,14 @@ async function saveSelectedPieces() {
     try {
       let originalUrl = p.originalImageUrl;
       let processedUrl = p.processedImageUrl;
-      if (p.cropFile) {
+      const usingAiFlatLay =
+        p.activeVisualSource === 'flatlay' &&
+        !!p.flatLayStudioUrl &&
+        p.cutoutEngine === 'ai_flatlay';
+      if (usingAiFlatLay && p.flatLayStudioUrl) {
+        processedUrl = p.flatLayStudioUrl;
+        originalUrl = p.flatLayWhiteBgUrl || p.originalImageUrl || p.flatLayStudioUrl;
+      } else if (p.cropFile) {
         await waitForPieceCutout(p);
         processedUrl = `svg://${p.svgType}`;
         try {
@@ -1074,10 +1240,12 @@ function ensureInspirationLoaded() {
 
 onMounted(() => {
   if (scanMode.value === 'inspiration') ensureInspirationLoaded();
+  preloadSegFormerSession();
 });
 
 watch(scanMode, (m) => {
   if (m === 'inspiration') ensureInspirationLoaded();
+  if (m === 'item') preloadSegFormerSession();
 });
 
 function sleep(ms: number) {
@@ -1134,8 +1302,27 @@ function sleep(ms: number) {
             </button>
           </div>
 
-          <div v-if="itemScan.done && itemScan.uploadedCutoutDataUrl" class="flex items-center gap-1.5">
-            <div class="inline-flex p-0.5 rounded-full bg-[#F5F5F5] text-[11.5px]">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              @click="toggleAutoFlatLay"
+              :title="
+                flatLayApiReady
+                  ? '本地秒拆后自动调用云端 AI 补全遮挡并重建纯白底平整棚拍图'
+                  : '需先在设置中配置百炼 VTON 或通用生图通道'
+              "
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11.5px] font-medium transition"
+              :class="
+                autoFlatLayEnabled
+                  ? 'bg-black text-white border-black'
+                  : 'bg-[#F5F5F5] text-[#555555] border-transparent hover:border-black/20 hover:text-black'
+              "
+            >
+              <AppIcon name="sparkles" :size="11" />
+              {{ autoFlatLayEnabled ? '自动棚拍重建' : '极速抠图' }}
+            </button>
+
+            <div v-if="itemScan.done && itemScan.uploadedCutoutDataUrl" class="inline-flex p-0.5 rounded-full bg-[#F5F5F5] text-[11.5px]">
               <button
                 type="button"
                 @click="itemScan.viewMode = 'original'"
@@ -1288,20 +1475,43 @@ function sleep(ms: number) {
             </template>
           </div>
 
-          <button
-            v-if="itemScan.done && itemScan.pieces.length > 0"
-            type="button"
-            @click="detailViewMode = !detailViewMode"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[12px] font-medium transition shrink-0"
-            :class="
-              detailViewMode
-                ? 'bg-black text-white border-black'
-                : 'bg-white text-black border-black/[0.12] hover:border-black'
-            "
-          >
-            <AppIcon :name="detailViewMode ? 'list' : 'layout-grid'" :size="13" />
-            {{ detailViewMode ? '简洁视图' : '详细视图' }}
-          </button>
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              v-if="itemScan.done && selectedFile && selectablePieces.length > 0"
+              type="button"
+              @click="runBatchFlatLayReconstruct()"
+              :disabled="batchFlatLayRunning"
+              :title="
+                flatLayApiReady
+                  ? '将全部未重建单品转为完整平整的纯白电商棚拍图（补全遮挡部位）'
+                  : '点击前往配置生图/百炼模型'
+              "
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[12px] font-medium transition disabled:opacity-60"
+              :class="
+                batchFlatLayRunning
+                  ? 'bg-black text-white border-black'
+                  : 'bg-[#FAFAFA] text-black border-black/[0.12] hover:border-black hover:bg-black hover:text-white'
+              "
+            >
+              <AppIcon v-if="batchFlatLayRunning" name="loader" :size="12" class="animate-spin" />
+              <AppIcon v-else name="sparkles" :size="12" />
+              {{ batchFlatLayRunning ? '棚拍重建中…' : '✨ 全部转棚拍图' }}
+            </button>
+            <button
+              v-if="itemScan.done && itemScan.pieces.length > 0"
+              type="button"
+              @click="detailViewMode = !detailViewMode"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[12px] font-medium transition shrink-0"
+              :class="
+                detailViewMode
+                  ? 'bg-black text-white border-black'
+                  : 'bg-white text-black border-black/[0.12] hover:border-black'
+              "
+            >
+              <AppIcon :name="detailViewMode ? 'list' : 'layout-grid'" :size="13" />
+              {{ detailViewMode ? '简洁视图' : '详细视图' }}
+            </button>
+          </div>
         </div>
 
         <!-- Select All / Delete Bar (Matches 2.mp4 00:19) -->
@@ -1402,13 +1612,19 @@ function sleep(ms: number) {
                 class="relative w-16 h-16 rounded-2xl bg-[#F5F5F5] ring-1 ring-inset ring-black/[0.05] p-1.5 shrink-0 overflow-hidden"
                 :class="[
                   !p.selected && !p.saved && p.duplicateOf ? 'opacity-50' : '',
-                  p.cutoutStatus === 'running' ? 'cutout-shimmer' : '',
+                  p.cutoutStatus === 'running' || p.flatLayStatus === 'running' ? 'cutout-shimmer' : '',
                 ]"
-                :title="p.cutoutStatus === 'running' ? '正在移除背景…' : '点击右下角魔棒可精修抠图'"
+                :title="
+                  p.flatLayStatus === 'running'
+                    ? '正在生成平整棚拍图…'
+                    : p.cutoutStatus === 'running'
+                      ? '正在移除背景…'
+                      : '点击右下角魔棒可精修抠图'
+                "
               >
                 <GarmentVisual :image-url="p.processedImageUrl" :svg-type="p.svgType" :color-hex="p.colorHex" :alt="p.name" />
                 <button
-                  v-if="!p.saved && p.cutoutStatus !== 'running' && !p.processedImageUrl.startsWith('svg://')"
+                  v-if="!p.saved && p.cutoutStatus !== 'running' && p.flatLayStatus !== 'running' && !p.processedImageUrl.startsWith('svg://')"
                   type="button"
                   @click.stop="openMaskEditorForPiece(p)"
                   aria-label="精修抠图"
@@ -1429,14 +1645,22 @@ function sleep(ms: number) {
                 @click="toggleExpand(p)"
               >
                 <span class="min-w-0 flex-1">
-                  <template v-if="p.cutoutStatus === 'running'">
+                  <template v-if="p.cutoutStatus === 'running' && (!p.name || p.name === '识别单品')">
                     <span class="block h-4 w-16 rounded bg-[#EDEDED] animate-pulse" />
                     <span class="block h-3.5 w-28 rounded bg-[#F2F2F2] mt-2 animate-pulse" />
                   </template>
                   <template v-else>
-                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F2F2F2] text-[#333333] text-[11px] font-medium">
-                      <AppIcon :name="categoryIconName(p.category)" :size="11" />
-                      {{ categoryLabel(p.category) }}
+                    <span class="flex flex-wrap items-center gap-1.5">
+                      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F2F2F2] text-[#333333] text-[11px] font-medium">
+                        <AppIcon :name="categoryIconName(p.category)" :size="11" />
+                        {{ categoryLabel(p.category) }}
+                      </span>
+                      <span
+                        v-if="p.activeVisualSource === 'flatlay' && p.flatLayStatus === 'done'"
+                        class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-black text-white text-[10px] font-medium"
+                      >
+                        AI 棚拍
+                      </span>
                     </span>
                     <span class="flex items-center gap-1.5 mt-1">
                       <span
@@ -1445,7 +1669,15 @@ function sleep(ms: number) {
                       />
                       <span class="text-[14.5px] font-semibold text-black truncate">{{ p.name }}</span>
                     </span>
-                    <span class="block mt-0.5 text-[12px] text-[#777777] truncate">{{ summaryLine(p) }}</span>
+                    <span class="block mt-0.5 text-[12px] text-[#777777] truncate">
+                      {{
+                        p.flatLayStatus === 'running'
+                          ? '正在生成平整棚拍图…'
+                          : p.cutoutStatus === 'running'
+                            ? '正在智能抠图…'
+                            : summaryLine(p)
+                      }}
+                    </span>
                   </template>
                 </span>
                 <AppIcon
@@ -1456,6 +1688,65 @@ function sleep(ms: number) {
                   :class="detailViewMode || p.expanded ? 'rotate-90' : ''"
                 />
               </button>
+
+              <!-- Per-Piece 4th-Gen Try-Off Studio Flat-Lay Action -->
+              <div
+                v-if="!p.saved && !itemScan.isScanning && selectedFile"
+                class="shrink-0 flex items-center gap-1"
+              >
+                <div
+                  v-if="p.flatLayStatus === 'done' && p.flatLayStudioUrl"
+                  class="flex items-center gap-1"
+                >
+                  <div
+                    class="inline-flex items-center rounded-full bg-[#F5F5F5] p-0.5 border border-black/[0.06] text-[11px]"
+                  >
+                    <button
+                      type="button"
+                      @click.stop="toggleFlatLayVisualSource(p, 'flatlay')"
+                      class="px-2 py-0.5 rounded-full font-medium transition"
+                      :class="p.activeVisualSource === 'flatlay' ? 'bg-black text-white' : 'text-[#666666] hover:text-black'"
+                    >
+                      棚拍图
+                    </button>
+                    <button
+                      type="button"
+                      @click.stop="toggleFlatLayVisualSource(p, 'cutout')"
+                      class="px-2 py-0.5 rounded-full font-medium transition"
+                      :class="p.activeVisualSource === 'cutout' ? 'bg-black text-white' : 'text-[#666666] hover:text-black'"
+                    >
+                      原抠图
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    @click.stop="reconstructPieceFlatLay(p, scanRunId, false, true)"
+                    title="重新生成棚拍图"
+                    aria-label="重新生成棚拍图"
+                    class="w-6 h-6 rounded-full border border-black/[0.1] bg-white text-[#666666] hover:text-black hover:border-black flex items-center justify-center transition"
+                  >
+                    <AppIcon name="refresh" :size="11" />
+                  </button>
+                </div>
+                <button
+                  v-else
+                  type="button"
+                  @click.stop="reconstructPieceFlatLay(p)"
+                  :disabled="p.flatLayStatus === 'running'"
+                  title="基于当前抠图调用云端 AI 展平褶皱、补全遮挡，生成纯白底棚拍商品图（可随时切回原抠图）"
+                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-medium transition disabled:opacity-60"
+                  :class="
+                    p.flatLayStatus === 'running'
+                      ? 'bg-black text-white border-black'
+                      : 'bg-white text-black border-black/[0.14] hover:border-black hover:bg-black hover:text-white'
+                  "
+                >
+                  <AppIcon v-if="p.flatLayStatus === 'running'" name="loader" :size="11" class="animate-spin" />
+                  <AppIcon v-else name="sparkles" :size="11" />
+                  <span class="hidden sm:inline">{{ p.flatLayStatus === 'running' ? '重建中…' : '转棚拍图' }}</span>
+                  <span class="sm:hidden">{{ p.flatLayStatus === 'running' ? '…' : '棚拍' }}</span>
+                </button>
+              </div>
             </div>
 
             <!-- Expanded / Detail-View Editor -->

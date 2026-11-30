@@ -151,6 +151,15 @@ async function getSegFormerSession(): Promise<{ ort: OrtModule; session: OrtSess
   return sessionPromise;
 }
 
+/**
+ * Preload the SegFormer session and WASM runtime in the background
+ * so that when the user takes or selects a photo, the 20MB model is already in memory or browser cache.
+ */
+export function preloadSegFormerSession(): void {
+  if (typeof window === 'undefined') return;
+  void getSegFormerSession().catch(() => {});
+}
+
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -181,7 +190,7 @@ function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality?: number)
  * with per-class softmax probabilities for smooth edge alpha reconstruction.
  * Call `disposeParsedClothesMap(parsed)` when finished to release the object URL.
  */
-export async function parseClothesSemanticMap(file: File, timeoutMs = 45000): Promise<ParsedClothesMap> {
+export async function parseClothesSemanticMap(file: File, timeoutMs = 90000): Promise<ParsedClothesMap> {
   const objectUrl = URL.createObjectURL(file);
   try {
     const runTask = (async (): Promise<ParsedClothesMap> => {
@@ -852,10 +861,31 @@ export function planGarmentsFromSemanticMap(parsed: ParsedClothesMap): Discovere
     });
   }
 
-  // Avoid emitting a tiny skirt/upper fragment when a full dress dominates the body
+  // Avoid emitting duplicate skirt/upper fragments when a full seated/draped dress dominates the body
+  const bboxContainment = (inner: BoundingBox, outer: BoundingBox): number => {
+    const ix0 = Math.max(inner.x, outer.x);
+    const iy0 = Math.max(inner.y, outer.y);
+    const ix1 = Math.min(inner.x + inner.w, outer.x + outer.w);
+    const iy1 = Math.min(inner.y + inner.h, outer.y + outer.h);
+    const iw = Math.max(0, ix1 - ix0);
+    const ih = Math.max(0, iy1 - iy0);
+    const innerArea = Math.max(1e-6, inner.w * inner.h);
+    return (iw * ih) / innerArea;
+  };
+
   const dress = found.find((f) => f.id === 'dress');
   if (dress && dress.pixelRatio >= 0.04) {
-    return found.filter((f) => !(f.id === 'skirt' && f.pixelRatio < dress.pixelRatio * 0.35));
+    return found.filter((f) => {
+      if (f.id === 'skirt') {
+        return !(f.pixelRatio < dress.pixelRatio * 0.45 || bboxContainment(f.bbox, dress.bbox) >= 0.55);
+      }
+      if (f.id === 'upper') {
+        const heavyContain = f.pixelRatio < dress.pixelRatio * 0.55 && bboxContainment(f.bbox, dress.bbox) >= 0.55;
+        const tinyUpper = f.pixelRatio < dress.pixelRatio * 0.3;
+        return !(heavyContain || tinyUpper);
+      }
+      return true;
+    });
   }
 
   return found;

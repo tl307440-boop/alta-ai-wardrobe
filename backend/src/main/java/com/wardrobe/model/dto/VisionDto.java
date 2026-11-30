@@ -95,6 +95,18 @@ public class VisionDto {
     @Builder
     @NoArgsConstructor
     @AllArgsConstructor
+    public static class FlatLayReconstructVo {
+        private String studioImageUrl;
+        private String whiteBgImageUrl;
+        private boolean transparentCutout;
+        private String engineUsed;
+        private String notice;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
     public static class InspirationItemMatch {
         private String slotLabel;
         private String name;

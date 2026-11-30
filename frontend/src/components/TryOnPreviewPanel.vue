@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
+import { aiConfigApi } from '@/api/modules';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
-import type { OutfitPlanVo, TryOnJob, VisualPieceFeature } from '@/types';
+import type { CustomStudioModel, OutfitPlanVo, TryOnJob, VisualPieceFeature } from '@/types';
 import AppIcon from './AppIcon.vue';
 import GarmentVisual from './GarmentVisual.vue';
 
@@ -32,7 +33,7 @@ const stylePreset = ref<'studio_white' | 'street_shanghai' | 'window_light' | 'm
 const generationMode = ref<'auto' | 'hd' | 'chat_stream'>('auto');
 const customPrompt = ref('');
 const selectedModelPreset = ref<string>(
-  wardrobeStore.aiConfig.modelReferenceUrl ? 'user' : '/alta/models/female-1.jpg'
+  wardrobeStore.aiConfig.modelReferenceUrl ? 'user' : '/alta/models/female-sweet.jpg'
 );
 const upperGarmentPreference = ref<'outerwear' | 'top'>('outerwear');
 const submitting = ref(false);
@@ -46,11 +47,56 @@ const nowTick = ref(Date.now());
 
 let ticker: number | null = null;
 
-const STANDARD_MODELS = [
-  { id: '/alta/models/female-1.jpg', label: '标准女模 · 气质', thumb: '/alta/models/female-1.jpg' },
-  { id: '/alta/models/female-2.jpg', label: '标准女模 · 休闲', thumb: '/alta/models/female-2.jpg' },
-  { id: '/alta/models/male-1.jpg', label: '标准男模 · 通勤', thumb: '/alta/models/male-1.jpg' },
+interface ModelShowcaseItem {
+  id: string;
+  label: string;
+  shortTag: string;
+  faceVibe: string;
+  fitFor: string;
+  thumb: string;
+  isUserRef?: boolean;
+  isCustomAi?: boolean;
+  filename?: string;
+}
+
+const STANDARD_MODELS: ModelShowcaseItem[] = [
+  {
+    id: '/alta/models/female-sweet.jpg',
+    label: '甜妹 · 初恋脸',
+    shortTag: '甜美圆眼 · 162cm',
+    faceVibe: '胶原幼态圆眼 · 空气刘海黑直发',
+    fitFor: '适合甜美少女、学院风、软糯针织与连衣裙',
+    thumb: '/alta/models/female-sweet.jpg',
+  },
+  {
+    id: '/alta/models/female-yujie.jpg',
+    label: '御姐 · 气场脸',
+    shortTag: '精致浓颜 · 172cm',
+    faceVibe: '立体瓜子脸 · 复古红唇波浪长发',
+    fitFor: '适合大女主风衣、西装通勤、轻熟礼服与辣妹装',
+    thumb: '/alta/models/female-yujie.jpg',
+  },
+];
+
+const MODEL_ARCHETYPE_OPTIONS = [
+  { key: 'sweet_pure', label: '纯欲甜妹', hint: '软萌杏眼 · 梨涡浅笑 · 162cm' },
+  { key: 'sweet_campus', label: '元气甜妹', hint: '无辜鹿眼 · 高马尾校花 · 160cm' },
+  { key: 'sweet_doll', label: '软萌幼态', hint: '圆润鹅蛋脸 · 漫画齐刘海 · 159cm' },
+  { key: 'gentle_firstlove', label: '温柔初恋', hint: '弯眉浅笑 · 锁骨微卷 · 166cm' },
+  { key: 'cool_minimal', label: '清冷淡颜', hint: '高智骨相 · 齐肩黑直发 · 170cm' },
+  { key: 'yujie_kusa', label: '酷飒御姐', hint: '立体浓颜 · 利落短发 · 172cm' },
+  { key: 'male_salt', label: '盐系男模', hint: '干净少年 · 顺毛短发 · 182cm' },
 ] as const;
+
+const customModels = ref<CustomStudioModel[]>([]);
+const previewOpen = ref(false);
+const previewModelId = ref<string>('');
+const previewZoomFace = ref(false);
+const customModalOpen = ref(false);
+const customArchetype = ref<string>('sweet_pure');
+const customModelPrompt = ref('');
+const generatingCustomModel = ref(false);
+const deletingModelFilename = ref<string | null>(null);
 
 const STYLE_PRESETS = [
   { id: 'studio_white', label: '极简纯白棚拍' },
@@ -152,10 +198,149 @@ watch(
     if (next && !prev) {
       selectedModelPreset.value = 'user';
     } else if (!next && selectedModelPreset.value === 'user') {
-      selectedModelPreset.value = '/alta/models/female-1.jpg';
+      selectedModelPreset.value = '/alta/models/female-sweet.jpg';
     }
   }
 );
+
+const allPreviewableModels = computed<ModelShowcaseItem[]>(() => {
+  const list: ModelShowcaseItem[] = [];
+  if (modelRefUrl.value) {
+    list.push({
+      id: 'user',
+      label: '本人参考照',
+      shortTag: '已上传个人照',
+      faceVibe: '使用你上传的本人形象进行 1:1 虚拟试穿',
+      fitFor: '全身正面自然光站姿效果最佳',
+      thumb: modelRefUrl.value,
+      isUserRef: true,
+    });
+  }
+  list.push(...STANDARD_MODELS);
+  for (const cm of customModels.value) {
+    list.push({
+      id: cm.id,
+      label: cm.label,
+      shortTag: cm.shortTag,
+      faceVibe: cm.faceVibe,
+      fitFor: cm.fitFor,
+      thumb: cm.imageUrl,
+      isCustomAi: true,
+      filename: cm.filename,
+    });
+  }
+  return list;
+});
+
+const activePreviewIndex = computed(() => {
+  const idx = allPreviewableModels.value.findIndex((m) => m.id === previewModelId.value);
+  return idx >= 0 ? idx : 0;
+});
+
+const activePreviewModel = computed<ModelShowcaseItem | null>(
+  () => allPreviewableModels.value[activePreviewIndex.value] || null
+);
+
+function openModelPreview(id?: string) {
+  const target = id || selectedModelPreset.value || allPreviewableModels.value[0]?.id || '';
+  if (!target) return;
+  previewModelId.value = target;
+  previewZoomFace.value = false;
+  previewOpen.value = true;
+}
+
+function closeModelPreview() {
+  previewOpen.value = false;
+  previewZoomFace.value = false;
+}
+
+function stepPreviewModel(delta: number) {
+  const total = allPreviewableModels.value.length;
+  if (total <= 1) return;
+  const nextIdx = (activePreviewIndex.value + delta + total) % total;
+  previewModelId.value = allPreviewableModels.value[nextIdx].id;
+  previewZoomFace.value = false;
+}
+
+function selectFromPreview() {
+  if (activePreviewModel.value) {
+    selectedModelPreset.value = activePreviewModel.value.id;
+  }
+  closeModelPreview();
+}
+
+function openCustomModelGenerator() {
+  if (!vtonReady.value && !hasImageApiReady.value) {
+    toast.show('尚未配置生图或百炼多图模型，请先前往设置配置', '去配置', () =>
+      router.push({ path: '/profile', query: { tab: 'settings', panel: 'ai' } })
+    );
+    return;
+  }
+  customModalOpen.value = true;
+}
+
+async function handleGenerateCustomModel() {
+  if (generatingCustomModel.value) return;
+  if (!vtonReady.value && !hasImageApiReady.value) {
+    toast.show('请先配置百炼 VTON 或通用生图通道后再生成模特', '去配置', () =>
+      router.push({ path: '/profile', query: { tab: 'settings', panel: 'ai' } })
+    );
+    return;
+  }
+  generatingCustomModel.value = true;
+  try {
+    const created = await aiConfigApi.generateCustomModel({
+      archetype: customArchetype.value,
+      customPrompt: customModelPrompt.value.trim() || undefined,
+    });
+    customModels.value = [created, ...customModels.value.filter((m) => m.id !== created.id)];
+    selectedModelPreset.value = created.id;
+    customModalOpen.value = false;
+    customModelPrompt.value = '';
+    toast.show(`专属模特「${created.label}」已生成并设为当前试穿模特`);
+    openModelPreview(created.id);
+  } catch (e: any) {
+    toast.show(e?.message || 'AI 生成专属模特失败');
+  } finally {
+    generatingCustomModel.value = false;
+  }
+}
+
+async function handleDeleteCustomModel(item: ModelShowcaseItem) {
+  if (!item.filename || deletingModelFilename.value) return;
+  deletingModelFilename.value = item.filename;
+  try {
+    await aiConfigApi.deleteCustomModel(item.filename);
+    customModels.value = customModels.value.filter((m) => m.filename !== item.filename);
+    if (selectedModelPreset.value === item.id) {
+      selectedModelPreset.value = modelRefUrl.value ? 'user' : '/alta/models/female-sweet.jpg';
+    }
+    if (previewOpen.value && previewModelId.value === item.id) {
+      if (allPreviewableModels.value.length > 0) {
+        previewModelId.value = allPreviewableModels.value[0].id;
+      } else {
+        closeModelPreview();
+      }
+    }
+    toast.show('已移除该定制模特');
+  } catch (e: any) {
+    toast.show(e?.message || '删除模特失败');
+  } finally {
+    deletingModelFilename.value = null;
+  }
+}
+
+function onLightboxKeydown(e: KeyboardEvent) {
+  if (previewOpen.value) {
+    if (e.key === 'Escape') closeModelPreview();
+    else if (e.key === 'ArrowLeft') stepPreviewModel(-1);
+    else if (e.key === 'ArrowRight') stepPreviewModel(1);
+    return;
+  }
+  if (customModalOpen.value && e.key === 'Escape' && !generatingCustomModel.value) {
+    customModalOpen.value = false;
+  }
+}
 
 const displayPieces = computed<VisualPieceFeature[]>(() => {
   const reportPieces = selectedJob.value?.visualReport?.pieces;
@@ -216,12 +401,20 @@ watch(
 
 onMounted(() => {
   void lookbookStore.refreshTryOnJobs();
+  void aiConfigApi
+    .listCustomModels()
+    .then((list) => {
+      customModels.value = list || [];
+    })
+    .catch(() => {});
+  window.addEventListener('keydown', onLightboxKeydown);
   ticker = window.setInterval(() => {
     nowTick.value = Date.now();
   }, 1000);
 });
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', onLightboxKeydown);
   if (ticker !== null) {
     window.clearInterval(ticker);
     ticker = null;
@@ -452,59 +645,111 @@ function downloadPreview() {
         </button>
       </div>
 
-      <!-- Model Picker: User Reference Photo + Built-in Standard Studio Models -->
+      <!-- Model Picker: User Reference Photo + Brand-New Chinese Models + Custom AI Models + HD Lightbox -->
       <div class="p-3 rounded-2xl bg-[#FAFAFA] border border-black/[0.06] space-y-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="text-[12px] font-medium text-black">选择试穿模特（正面全身照效果最佳）</span>
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-[12px] font-medium text-black">选择试穿模特</span>
+            <span class="text-[11px] text-[#777777]">点击右上角眼睛可放大预览脸型与全身</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              @click="openModelPreview()"
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white hover:bg-[#F2F2F2] border border-black/15 text-[11px] font-medium text-black transition"
+            >
+              <AppIcon name="eye" :size="12" />
+              大图浏览
+            </button>
+            <button
+              type="button"
+              @click="openCustomModelGenerator()"
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black text-white hover:bg-[#262626] text-[11px] font-medium transition"
+            >
+              <AppIcon name="sparkles" :size="11" />
+              AI 捏新模特
+            </button>
             <input ref="refInput" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" @change="handleUploadRef" />
             <button
               type="button"
               @click="refInput?.click()"
               :disabled="uploadingRef"
-              class="px-3 py-1 rounded-full bg-white hover:bg-black hover:text-white border border-black/15 text-[11px] font-medium text-black transition"
+              class="px-2.5 py-1 rounded-full bg-white hover:bg-black hover:text-white border border-black/15 text-[11px] font-medium text-black transition"
             >
               {{ uploadingRef ? '上传中...' : modelRefUrl ? '更换本人参考照' : '+ 上传本人全身照' }}
             </button>
           </div>
         </div>
 
-        <div class="grid grid-cols-3 sm:grid-cols-4 gap-2">
-          <button
-            v-if="modelRefUrl"
-            type="button"
-            @click="selectedModelPreset = 'user'"
-            class="p-1.5 rounded-xl border text-left transition flex items-center gap-2"
-            :class="
-              selectedModelPreset === 'user'
-                ? 'border-black bg-white ring-1 ring-black'
-                : 'border-black/[0.08] bg-white/70 hover:border-black/30'
-            "
-          >
-            <img :src="modelRefUrl" alt="本人参考照" class="w-9 h-12 rounded-lg object-cover object-top shrink-0 bg-[#F5F5F5]" />
-            <div class="min-w-0">
-              <div class="text-[11px] font-medium text-black truncate">本人参考照</div>
-              <div class="text-[10px] text-[#666666] truncate">{{ selectedModelPreset === 'user' ? '已选中' : '点击使用' }}</div>
-            </div>
-          </button>
-
-          <button
-            v-for="m in STANDARD_MODELS"
+        <div class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2.5">
+          <div
+            v-for="m in allPreviewableModels"
             :key="m.id"
-            type="button"
+            role="button"
+            tabindex="0"
             @click="selectedModelPreset = m.id"
-            class="p-1.5 rounded-xl border text-left transition flex items-center gap-2"
+            @keydown.enter.prevent="selectedModelPreset = m.id"
+            class="group relative rounded-2xl border bg-white overflow-hidden cursor-pointer transition flex flex-col"
             :class="
               selectedModelPreset === m.id
-                ? 'border-black bg-white ring-1 ring-black'
-                : 'border-black/[0.08] bg-white/70 hover:border-black/30'
+                ? 'border-black ring-1 ring-black shadow-xs'
+                : 'border-black/[0.08] hover:border-black/35'
             "
           >
-            <img :src="m.thumb" :alt="m.label" class="w-9 h-12 rounded-lg object-cover object-top shrink-0 bg-white" />
-            <div class="min-w-0">
-              <div class="text-[11px] font-medium text-black truncate">{{ m.label }}</div>
-              <div class="text-[10px] text-[#666666] truncate">棚拍白底</div>
+            <div class="relative aspect-[3/4] w-full bg-white overflow-hidden">
+              <img
+                :src="m.thumb"
+                :alt="m.label"
+                class="w-full h-full object-cover object-top transition duration-300 group-hover:scale-[1.03]"
+              />
+              <!-- Selected Checkmark Badge -->
+              <span
+                v-if="selectedModelPreset === m.id"
+                class="absolute top-1.5 left-1.5 w-5 h-5 rounded-full bg-black text-white flex items-center justify-center shadow-xs"
+                aria-label="已选中"
+              >
+                <AppIcon name="check" :size="11" />
+              </span>
+              <!-- High-Res Preview Trigger -->
+              <button
+                type="button"
+                @click.stop="openModelPreview(m.id)"
+                title="预览模特大图与脸型"
+                :aria-label="`预览 ${m.label}`"
+                class="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-white/90 hover:bg-black hover:text-white text-black border border-black/10 flex items-center justify-center shadow-xs transition"
+              >
+                <AppIcon name="eye" :size="12" />
+              </button>
+              <!-- Delete Trigger for User-Generated Custom Models -->
+              <button
+                v-if="m.isCustomAi && m.filename"
+                type="button"
+                @click.stop="handleDeleteCustomModel(m)"
+                :disabled="deletingModelFilename === m.filename"
+                title="删除该定制模特"
+                aria-label="删除定制模特"
+                class="absolute bottom-1.5 right-1.5 w-5 h-5 rounded-full bg-white/90 hover:bg-black hover:text-white text-[#666666] opacity-0 group-hover:opacity-100 flex items-center justify-center shadow-xs transition"
+              >
+                <AppIcon name="x" :size="10" />
+              </button>
             </div>
+            <div class="px-2 py-1.5 bg-white border-t border-black/[0.05]">
+              <div class="text-[11.5px] font-medium text-black truncate">{{ m.label }}</div>
+              <div class="text-[10px] text-[#666666] truncate">{{ m.shortTag }}</div>
+            </div>
+          </div>
+
+          <!-- Dashed Card: Generate Custom Sweet/Yujie AI Model -->
+          <button
+            type="button"
+            @click="openCustomModelGenerator()"
+            class="rounded-2xl border border-dashed border-black/20 hover:border-black bg-white/70 hover:bg-white transition flex flex-col items-center justify-center text-center p-2.5 min-h-[140px]"
+          >
+            <span class="w-8 h-8 rounded-full bg-[#F5F5F5] flex items-center justify-center text-black mb-1.5">
+              <AppIcon name="sparkles" :size="15" />
+            </span>
+            <span class="text-[11.5px] font-medium text-black">AI 捏新模特</span>
+            <span class="text-[10px] text-[#777777] mt-0.5 leading-tight">纯欲甜妹 / 元气甜妹 / 清冷 / 盐系</span>
           </button>
         </div>
       </div>
@@ -917,5 +1162,215 @@ function downloadPreview() {
         </div>
       </div>
     </div>
+
+    <!-- High-Res Model Lightbox Preview Modal -->
+    <Teleport to="body">
+      <div
+        v-if="previewOpen && activePreviewModel"
+        role="dialog"
+        aria-modal="true"
+        aria-label="模特大图预览"
+        @click.self="closeModelPreview()"
+        class="fixed inset-0 z-[80] bg-black/65 backdrop-blur-sm flex items-center justify-center p-4"
+      >
+        <div class="relative w-full max-w-[780px] rounded-3xl bg-white border border-black/[0.08] shadow-2xl overflow-hidden grid grid-cols-1 md:grid-cols-12">
+          <!-- Left: Large Pure-White Studio Portrait + Face Zoom Toggle -->
+          <div class="md:col-span-7 relative bg-[#FAFAFA] flex items-center justify-center p-4 min-h-[380px] max-h-[76vh] overflow-hidden">
+            <img
+              :src="activePreviewModel.thumb"
+              :alt="activePreviewModel.label"
+              class="max-h-[68vh] w-auto rounded-2xl object-contain bg-white transition-transform duration-300 ease-out"
+              :class="previewZoomFace ? 'scale-[1.9] origin-top' : 'scale-100 origin-center'"
+            />
+
+            <!-- Prev / Next Arrows -->
+            <button
+              v-if="allPreviewableModels.length > 1"
+              type="button"
+              @click="stepPreviewModel(-1)"
+              aria-label="上一位模特"
+              class="absolute left-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-white/95 hover:bg-black hover:text-white text-black border border-black/10 flex items-center justify-center shadow-sm transition"
+            >
+              <AppIcon name="chevron-left" :size="18" />
+            </button>
+            <button
+              v-if="allPreviewableModels.length > 1"
+              type="button"
+              @click="stepPreviewModel(1)"
+              aria-label="下一位模特"
+              class="absolute right-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-white/95 hover:bg-black hover:text-white text-black border border-black/10 flex items-center justify-center shadow-sm transition"
+            >
+              <AppIcon name="chevron-right" :size="18" />
+            </button>
+
+            <!-- Zoom Face / Full Body Toggle -->
+            <button
+              type="button"
+              @click="previewZoomFace = !previewZoomFace"
+              class="absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-black/85 hover:bg-black text-white text-[11.5px] font-medium backdrop-blur-sm shadow-sm transition"
+            >
+              <AppIcon :name="previewZoomFace ? 'minimize' : 'maximize'" :size="12" />
+              {{ previewZoomFace ? '还原看全身' : '放大看脸型' }}
+            </button>
+          </div>
+
+          <!-- Right: Archetype Specs & CTA -->
+          <div class="md:col-span-5 p-5 md:p-6 flex flex-col justify-between bg-white border-t md:border-t-0 md:border-l border-black/[0.06]">
+            <div class="space-y-4">
+              <div class="flex items-start justify-between gap-2">
+                <div>
+                  <span class="font-mono text-[11px] text-[#666666]">
+                    {{ activePreviewIndex + 1 }} / {{ allPreviewableModels.length }}
+                  </span>
+                  <h4 class="text-[19px] font-semibold text-black mt-0.5">{{ activePreviewModel.label }}</h4>
+                  <p class="text-[12px] text-[#666666] mt-0.5">{{ activePreviewModel.shortTag }}</p>
+                </div>
+                <button
+                  type="button"
+                  @click="closeModelPreview()"
+                  aria-label="关闭预览"
+                  class="w-8 h-8 rounded-full bg-[#F5F5F5] hover:bg-black hover:text-white text-black flex items-center justify-center transition"
+                >
+                  <AppIcon name="x" :size="15" />
+                </button>
+              </div>
+
+              <div class="space-y-2.5 pt-2 border-t border-black/[0.06]">
+                <div class="p-3 rounded-2xl bg-[#FAFAFA] border border-black/[0.05]">
+                  <div class="text-[11px] text-[#777777]">五官与气质特征</div>
+                  <div class="text-[12.5px] font-medium text-black mt-0.5 leading-relaxed">
+                    {{ activePreviewModel.faceVibe }}
+                  </div>
+                </div>
+                <div class="p-3 rounded-2xl bg-[#FAFAFA] border border-black/[0.05]">
+                  <div class="text-[11px] text-[#777777]">推荐试穿风格</div>
+                  <div class="text-[12.5px] text-[#333333] mt-0.5 leading-relaxed">
+                    {{ activePreviewModel.fitFor }}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="pt-4 mt-4 border-t border-black/[0.06] space-y-2">
+              <button
+                type="button"
+                @click="selectFromPreview()"
+                class="w-full py-2.5 rounded-full text-[13.5px] font-medium transition flex items-center justify-center gap-1.5"
+                :class="
+                  selectedModelPreset === activePreviewModel.id
+                    ? 'bg-[#F2F2F2] text-black border border-black/15'
+                    : 'bg-black hover:bg-[#262626] text-white'
+                "
+              >
+                <AppIcon v-if="selectedModelPreset === activePreviewModel.id" name="check" :size="14" />
+                {{ selectedModelPreset === activePreviewModel.id ? '当前已选中' : '选用这位模特' }}
+              </button>
+              <button
+                v-if="activePreviewModel.isCustomAi && activePreviewModel.filename"
+                type="button"
+                @click="handleDeleteCustomModel(activePreviewModel)"
+                :disabled="deletingModelFilename === activePreviewModel.filename"
+                class="w-full py-2 rounded-full text-[12px] text-[#666666] hover:text-black hover:bg-[#F5F5F5] transition"
+              >
+                删除这位定制模特
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- Custom AI Sweet/Yujie Studio Model Generator Modal -->
+    <Teleport to="body">
+      <div
+        v-if="customModalOpen"
+        role="dialog"
+        aria-modal="true"
+        aria-label="AI 捏专属试穿模特"
+        @click.self="!generatingCustomModel && (customModalOpen = false)"
+        class="fixed inset-0 z-[80] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+      >
+        <div class="w-full max-w-[520px] rounded-3xl bg-white border border-black/[0.08] shadow-2xl p-5 md:p-6 space-y-4">
+          <div class="flex items-start justify-between gap-3">
+            <div>
+              <h4 class="text-[17px] font-semibold text-black">AI 捏专属试穿模特</h4>
+              <p class="text-[12px] text-[#666666] mt-0.5">
+                基于你的云端生图 / 百炼通道实时生成纯白底全身棚拍模特，保存后可反复试穿全衣橱
+              </p>
+            </div>
+            <button
+              type="button"
+              :disabled="generatingCustomModel"
+              @click="customModalOpen = false"
+              aria-label="关闭"
+              class="w-8 h-8 rounded-full bg-[#F5F5F5] hover:bg-black hover:text-white text-black flex items-center justify-center transition disabled:opacity-40"
+            >
+              <AppIcon name="x" :size="15" />
+            </button>
+          </div>
+
+          <div class="space-y-2">
+            <div class="text-[12px] font-medium text-black">选择脸型与气质模板</div>
+            <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              <button
+                v-for="opt in MODEL_ARCHETYPE_OPTIONS"
+                :key="opt.key"
+                type="button"
+                @click="customArchetype = opt.key"
+                class="p-2.5 rounded-2xl border text-left transition"
+                :class="
+                  customArchetype === opt.key
+                    ? 'border-black bg-black text-white'
+                    : 'border-black/[0.08] bg-[#FAFAFA] text-black hover:border-black/35'
+                "
+              >
+                <div class="text-[12.5px] font-semibold">{{ opt.label }}</div>
+                <div
+                  class="text-[10.5px] mt-0.5 leading-tight"
+                  :class="customArchetype === opt.key ? 'text-white/80' : 'text-[#666666]'"
+                >
+                  {{ opt.hint }}
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <div class="space-y-1.5">
+            <label for="custom-model-prompt" class="block text-[12px] font-medium text-black">
+              补充五官 / 发型 / 身高偏好（选填）
+            </label>
+            <input
+              id="custom-model-prompt"
+              v-model="customModelPrompt"
+              type="text"
+              :disabled="generatingCustomModel"
+              placeholder="如：梨涡笑眼、空气刘海黑色锁骨发、163cm 娇小感、自然淡妆"
+              class="w-full px-3.5 py-2.5 rounded-2xl bg-[#F5F5F5] focus:bg-white border border-transparent focus:border-black outline-none text-[12.5px] transition"
+            />
+          </div>
+
+          <div class="flex items-center justify-end gap-2 pt-2 border-t border-black/[0.06]">
+            <button
+              type="button"
+              :disabled="generatingCustomModel"
+              @click="customModalOpen = false"
+              class="px-4 py-2 rounded-full bg-[#F5F5F5] hover:bg-[#EAEAEA] text-black text-[12.5px] font-medium transition disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              :disabled="generatingCustomModel"
+              @click="handleGenerateCustomModel()"
+              class="px-5 py-2 rounded-full bg-black hover:bg-[#262626] text-white text-[12.5px] font-medium transition flex items-center gap-1.5 disabled:opacity-60"
+            >
+              <AppIcon v-if="generatingCustomModel" name="loader" :size="13" class="animate-spin" />
+              <AppIcon v-else name="sparkles" :size="13" />
+              {{ generatingCustomModel ? '正在生成专属模特…' : '立即生成并预览' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>

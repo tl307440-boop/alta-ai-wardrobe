@@ -6,10 +6,12 @@ import com.wardrobe.common.BusinessException;
 import com.wardrobe.common.ErrorCode;
 import com.wardrobe.common.JsonUtils;
 import com.wardrobe.mapper.WardrobeItemMapper;
+import com.wardrobe.model.dto.AiConfigDto;
 import com.wardrobe.model.dto.OutfitDto;
 import com.wardrobe.model.dto.VisionDto;
 import com.wardrobe.model.dto.WardrobeDto;
 import com.wardrobe.model.entity.WardrobeItem;
+import com.wardrobe.service.client.DashScopeVtonClient;
 import com.wardrobe.service.client.MultimodalLlmClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -26,6 +28,7 @@ public class VisionRecognitionService {
     private final StorageService storageService;
     private final AiConfigService aiConfigService;
     private final MultimodalLlmClient llmClient;
+    private final DashScopeVtonClient dashScopeVtonClient;
     private final WardrobeService wardrobeService;
     private final WardrobeItemMapper wardrobeItemMapper;
     private final CommerceMatchService commerceMatchService;
@@ -297,6 +300,424 @@ public class VisionRecognitionService {
                 .originalImageUrl(original.url())
                 .processedImageUrl(processedUrl)
                 .cutoutFallback(cutoutFallback)
+                .build();
+    }
+
+    /**
+     * 4th-Gen Try-Off Studio Flat-Lay Reconstruction: extracts a single target garment from a worn outfit photo
+     * (reconstructing occluded/folded parts cleanly onto pure #FFFFFF studio backdrop) via the caller's configured
+     * Bailian multimodal image model or OpenAI-compatible image-edit endpoint, then applies pure-JDK border
+     * flood-fill matting to produce a crisp transparent PNG ready for Alta gallery cards & flat-lay collage.
+     */
+    public VisionDto.FlatLayReconstructVo reconstructGarmentFlatLay(Long userId,
+                                                                    MultipartFile file,
+                                                                    MultipartFile cropFile,
+                                                                    String name,
+                                                                    String category,
+                                                                    String color,
+                                                                    String material,
+                                                                    String styleTags,
+                                                                    boolean removeWhiteBg) {
+        return reconstructGarmentFlatLay(userId, file, cropFile, null, name, category, color, material, styleTags, removeWhiteBg);
+    }
+
+    /**
+     * 4th-Gen Try-Off Studio Flat-Lay Reconstruction: prioritizes the clean browser cutout (`cutoutFile`)
+     * as the sole primary visual reference (`refs=1`) so surrounding human skin, necklaces, bags, or
+     * adjacent garments cannot leak into generation. Uses VLM visual anchoring to lock neckline, cut,
+     * seams, and fabric before calling Bailian / OpenAI image-edit, then applies border flood-fill matting.
+     */
+    public VisionDto.FlatLayReconstructVo reconstructGarmentFlatLay(Long userId,
+                                                                    MultipartFile file,
+                                                                    MultipartFile cropFile,
+                                                                    MultipartFile cutoutFile,
+                                                                    String name,
+                                                                    String category,
+                                                                    String color,
+                                                                    String material,
+                                                                    String styleTags,
+                                                                    boolean removeWhiteBg) {
+        StorageService.StoredImage validatedSource = storageService.validateImageOnly(file);
+        StorageService.StoredImage validatedCutout = null;
+        if (cutoutFile != null && !cutoutFile.isEmpty()) {
+            try {
+                validatedCutout = storageService.validateImageOnly(cutoutFile);
+            } catch (Exception e) {
+                log.warn("Optional cutoutFile ignored during flat-lay reconstruction: {}", e.getMessage());
+            }
+        }
+        StorageService.StoredImage validatedCrop = null;
+        if (cropFile != null && !cropFile.isEmpty()) {
+            try {
+                validatedCrop = storageService.validateImageOnly(cropFile);
+            } catch (Exception e) {
+                log.warn("Optional cropFile ignored during flat-lay reconstruction: {}", e.getMessage());
+            }
+        }
+
+        AiConfigService.ResolvedAiCredentials creds = aiConfigService.resolveForUser(userId);
+        if (!creds.vtonActive() && !creds.imageActive()) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "尚未配置云端生图或百炼多图编辑通道，请前往「我的 → 偏好与设置 → AI 模型配置」填写后使用棚拍重建");
+        }
+
+        String safeName = (name != null && !name.isBlank()) ? name.trim() : "目标服装单品";
+        String normCat = wardrobeService.normalizeCategory(category != null ? category : "top");
+        String catLabel = categoryToLabel(normCat);
+        String safeColor = (color != null && !color.isBlank()) ? color.trim() : "";
+        String safeMaterial = (material != null && !material.isBlank()) ? material.trim() : "";
+        String safeStyles = (styleTags != null && !styleTags.isBlank()) ? styleTags.trim() : "";
+
+        // Single-target-first conditioning (refs=1): cutoutFile > cropFile > full photo
+        final String refMode;
+        final StorageService.ConditioningJpeg primaryCond;
+        if (validatedCutout != null) {
+            refMode = "cutout_only";
+            primaryCond = storageService.toCutoutConditioningJpeg(validatedCutout.bytes());
+        } else if (validatedCrop != null) {
+            refMode = "crop_only";
+            primaryCond = storageService.toCutoutConditioningJpeg(validatedCrop.bytes());
+        } else {
+            refMode = "full_photo";
+            primaryCond = storageService.toCutoutConditioningJpeg(validatedSource.bytes());
+        }
+        String primaryDataUri = storageService.toDataUri(primaryCond.bytes(), "image/jpeg");
+
+        MultimodalLlmClient.FlatLayVisualAnchor anchor = llmClient.describeGarmentForFlatLay(
+                creds, primaryDataUri, safeName, catLabel, safeColor, "cutout_only".equals(refMode));
+        log.info("Starting flat-lay reconstruction: item={}, category={}, refMode={}, grayBg={}, grounded={}",
+                safeName, normCat, refMode, primaryCond.usedGrayBackdrop(), anchor != null);
+
+        String zhPrompt = buildFlatLayPromptZh(
+                safeName, catLabel, safeColor, safeMaterial, safeStyles, refMode, primaryCond.usedGrayBackdrop(), anchor);
+        String generalPrompt = buildFlatLayPromptBilingual(
+                safeName, catLabel, safeColor, safeMaterial, safeStyles, refMode, primaryCond.usedGrayBackdrop(), anchor);
+
+        byte[] generatedBytes = null;
+        String engineUsed = null;
+        Exception lastErr = null;
+
+        // Channel 1: Alibaba Bailian multimodal image edit (single-target conditioning)
+        if (creds.vtonActive()) {
+            try {
+                DashScopeVtonClient.VtonResult res = dashScopeVtonClient.runGarmentFlatLayExtraction(
+                        creds.vtonApiKey(), creds.vtonModel(), List.of(primaryDataUri), zhPrompt, safeName, refMode);
+                if (res != null && res.imageBytes() != null && res.imageBytes().length >= 64) {
+                    generatedBytes = res.imageBytes();
+                    engineUsed = "dashscope/" + res.modelUsed();
+                }
+            } catch (Exception ex) {
+                lastErr = ex;
+                log.warn("Bailian flat-lay reconstruction failed ({}), checking general image channel fallback", ex.getMessage());
+            }
+        }
+
+        // Channel 2: OpenAI-compatible general image edit (/images/edits -> /chat/completions stream)
+        if (generatedBytes == null && creds.imageActive()) {
+            try {
+                List<MultimodalLlmClient.ReferenceImageInput> refs = List.of(
+                        new MultimodalLlmClient.ReferenceImageInput("garment_target.jpg", "image/jpeg", primaryCond.bytes())
+                );
+                MultimodalLlmClient.GeneratedImageResult gen = llmClient.generateFlatLayGarment(creds, generalPrompt, refs);
+                if (gen != null && gen.imageBytes() != null && gen.imageBytes().length >= 64) {
+                    generatedBytes = gen.imageBytes();
+                    String modelName = (creds.imageModel() != null && !creds.imageModel().isBlank())
+                            ? creds.imageModel().trim() : "gpt-image-1";
+                    engineUsed = "image/" + modelName;
+                }
+            } catch (Exception ex) {
+                lastErr = ex;
+                log.warn("General image flat-lay reconstruction failed: {}", ex.getMessage());
+            }
+        }
+
+        if (generatedBytes == null || generatedBytes.length < 64) {
+            String reason = lastErr != null && lastErr.getMessage() != null ? lastErr.getMessage() : "上游未返回有效图片";
+            throw new BusinessException(ErrorCode.AI_UPSTREAM_ERROR, "AI 棚拍单品重建失败：" + reason);
+        }
+
+        StorageService.StoredImage whiteBgStored = storageService.storeGeneratedImageBytes(userId, generatedBytes, "flatlay_bg");
+        String studioUrl = whiteBgStored.url();
+        boolean transparentCutout = false;
+
+        if (removeWhiteBg) {
+            StorageService.StudioMattingResult matte = storageService.removePureWhiteStudioBackground(generatedBytes);
+            if (matte.succeeded() && matte.pngBytes() != null) {
+                StorageService.StoredImage cutoutStored = storageService.storeGeneratedImageBytes(userId, matte.pngBytes(), "flatlay");
+                studioUrl = cutoutStored.url();
+                transparentCutout = true;
+            }
+        }
+
+        String notice = transparentCutout
+                ? "已通过 " + engineUsed + " 重建为平整电商棚拍图并完成透明去底"
+                : "已通过 " + engineUsed + " 重建为纯白底平整棚拍图";
+
+        return VisionDto.FlatLayReconstructVo.builder()
+                .studioImageUrl(studioUrl)
+                .whiteBgImageUrl(whiteBgStored.url())
+                .transparentCutout(transparentCutout)
+                .engineUsed(engineUsed)
+                .notice(notice)
+                .build();
+    }
+
+    private String buildFlatLayPromptZh(String name, String catLabel, String color, String material,
+                                        String styleTags, String refMode, boolean usedGrayBackdrop,
+                                        MultimodalLlmClient.FlatLayVisualAnchor anchor) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("电商级服装单品高保真棚拍平铺修复（Studio Flat-Lay Restoration）。\n");
+        if ("cutout_only".equals(refMode)) {
+            sb.append("图1中已经是独立抠出的唯一目标单品，请严格以图1中的单品本体为基准，进行商业棚拍平铺修复。目标单品：")
+                    .append(catLabel).append("「").append(name).append("」");
+        } else if ("crop_only".equals(refMode)) {
+            sb.append("请仅从图1局部截图中提取出这唯一一件目标单品：")
+                    .append(catLabel).append("「").append(name).append("」")
+                    .append("，彻底剔除截图边缘的皮肤、背景及其他多余单品。");
+        } else {
+            sb.append("请仅从图1全身穿搭照中提取出这唯一一件目标单品：")
+                    .append(catLabel).append("「").append(name).append("」")
+                    .append("，彻底去除模特人体（头、发、颈、手臂、腿）、背景与其他衣物配饰。");
+        }
+        if (!color.isBlank()) sb.append("，参考色系：").append(color);
+        if (!material.isBlank()) sb.append("，材质：").append(material);
+        if (!styleTags.isBlank()) sb.append("，风格：").append(styleTags);
+        sb.append("。\n");
+
+        if (usedGrayBackdrop) {
+            sb.append("图1当前置于浅灰纯色底上以清晰展示浅色轮廓，输出时请将背景替换为100%纯白（#FFFFFF）并忠实保留该单品原本的浅色调与边缘轮廓。\n");
+        }
+        if (anchor != null) {
+            if (anchor.exactItem() != null && !anchor.exactItem().isBlank()) {
+                sb.append("精确款式：").append(anchor.exactItem()).append("。\n");
+            }
+            if (anchor.silhouetteAndCut() != null && !anchor.silhouetteAndCut().isBlank()) {
+                sb.append("版型与领袖结构：").append(anchor.silhouetteAndCut()).append("。\n");
+            }
+            if (anchor.fabricAndColor() != null && !anchor.fabricAndColor().isBlank()) {
+                sb.append("真实色系与面料：").append(anchor.fabricAndColor()).append("。\n");
+            }
+            if (anchor.keyDetails() != null && !anchor.keyDetails().isBlank()) {
+                sb.append("关键细节：").append(anchor.keyDetails()).append("。\n");
+            }
+            if (anchor.mustExclude() != null && !anchor.mustExclude().isBlank()) {
+                sb.append("严格禁止项：").append(anchor.mustExclude()).append("。\n");
+            }
+        }
+
+        sb.append("硬性保真约束：\n");
+        sb.append("1. 严格锁定图1原单品的真实款式：绝对禁止更改领型（例如一字肩严禁改成圆领）、禁止改变袖型与衣长廓形、禁止凭空添加图1中不存在的竖向中缝/压褶/纽扣/拉链/口袋/图案或文字；\n");
+        sb.append("2. 仅将图1中被折叠、透视倾斜或因遮挡缺失的边缘自然展平并对称补全，还原为一件平整熨烫好的正面平铺商品图；\n");
+        sb.append("3. 画面中只能保留这一件独立单品，严禁混入任何其他衣物、项链、包袋、衣架、人体部位或阴影杂物；\n");
+        sb.append("4. 单品居中完整展示（四周留约 10% 洁净留白），柔和均匀商业棚拍漫射光，100% 纯白无杂质背景（#FFFFFF），无水印文字。");
+        return sb.toString();
+    }
+
+    private String buildFlatLayPromptBilingual(String name, String catLabel, String color, String material,
+                                               String styleTags, String refMode, boolean usedGrayBackdrop,
+                                               MultimodalLlmClient.FlatLayVisualAnchor anchor) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("High-fidelity commercial e-commerce studio flat-lay restoration. ");
+        if ("cutout_only".equals(refMode)) {
+            sb.append("Image 1 already contains ONLY the isolated target item: ").append(catLabel).append(" \"").append(name).append("\". ")
+                    .append("Keep the exact garment pixels, silhouette, neckline, color, and construction of Image 1 intact, ");
+        } else {
+            sb.append("From Image 1, isolate ONLY this single target item: ").append(catLabel).append(" \"").append(name).append("\", ")
+                    .append("and completely remove any human skin, hair, neck, arms, other garments, necklaces, bags, hangers, and backgrounds. ");
+        }
+        if (!color.isBlank()) sb.append("(color: ").append(color).append(") ");
+        if (!material.isBlank()) sb.append("(material: ").append(material).append(") ");
+        if (!styleTags.isBlank()) sb.append("(style: ").append(styleTags).append(") ");
+        if (usedGrayBackdrop) {
+            sb.append("Image 1 uses a light neutral gray backdrop strictly to preserve light-colored edges; replace the background with 100% solid pure white (#FFFFFF) while preserving the light shade of the garment. ");
+        }
+        if (anchor != null) {
+            if (anchor.silhouetteAndCut() != null && !anchor.silhouetteAndCut().isBlank()) {
+                sb.append("Locked cut & neckline: ").append(anchor.silhouetteAndCut()).append(". ");
+            }
+            if (anchor.fabricAndColor() != null && !anchor.fabricAndColor().isBlank()) {
+                sb.append("Locked color & fabric: ").append(anchor.fabricAndColor()).append(". ");
+            }
+            if (anchor.keyDetails() != null && !anchor.keyDetails().isBlank()) {
+                sb.append("Key details to keep: ").append(anchor.keyDetails()).append(". ");
+            }
+            if (anchor.mustExclude() != null && !anchor.mustExclude().isBlank()) {
+                sb.append("Strictly forbidden: ").append(anchor.mustExclude()).append(". ");
+            }
+        }
+        sb.append("Only unfold creases, fix perspective tilt, and symmetrically complete occluded edges into a neatly steamed front-facing studio flat-lay shot. ");
+        sb.append("Do NOT alter the neckline (never turn off-shoulder into crew neck), do NOT invent nonexistent center seams, pleats, buttons, pockets, prints, or unrelated accessories. ");
+        sb.append("Center the single item with ~10% clean margin on a 100% solid pure white (#FFFFFF) studio background, soft even commercial lighting, zero edge shadows, no text or watermarks.");
+        return sb.toString();
+    }
+
+    private record ModelArchetypeSpec(
+            String key,
+            String label,
+            String shortTag,
+            String gender,
+            String faceVibe,
+            String fitFor,
+            String zhPromptDesc,
+            String enPromptDesc
+    ) {}
+
+    private static final Map<String, ModelArchetypeSpec> MODEL_ARCHETYPES = buildModelArchetypes();
+
+    private static Map<String, ModelArchetypeSpec> buildModelArchetypes() {
+        Map<String, ModelArchetypeSpec> map = new LinkedHashMap<>();
+        map.put("sweet_pure", new ModelArchetypeSpec(
+                "sweet_pure", "纯欲甜妹", "甜美软萌 · 162cm", "female",
+                "软萌杏眼 · 梨涡浅笑 · 氛围感黑长卷", "适合甜美少女、学院风、软糯针织与连衣裙",
+                "21岁中国甜美少女模特，身高162cm纤细比例，经典纯欲甜妹脸型：圆润清澈的杏眼、饱满幼态胶原苹果肌、淡淡粉嫩唇色与温柔梨涡浅笑、自然空气碎刘海与柔顺黑棕色长微卷发，穿着极简贴身奶白色圆领短袖T恤、浅蓝修身直筒牛仔裤和纯白小白鞋",
+                "21yo petite-slender Chinese woman (162cm), sweet soft Chinese Tianmei face with large round luminous eyes, youthful soft cheeks, gentle dimple smile, soft airy wispy bangs and glossy dark-brown slightly wavy long hair, wearing plain fitted cream-white short-sleeve tee, slim light-blue straight jeans, and clean white sneakers"
+        ));
+        map.put("sweet_campus", new ModelArchetypeSpec(
+                "sweet_campus", "元气甜妹", "校花初恋 · 160cm", "female",
+                "无辜鹿眼 · 空气刘海高马尾 · 青春校花感", "适合学院百褶裙、针织开衫、元气短裙与日常休闲",
+                "20岁中国元气校园甜妹模特，身高160cm娇小纤细比例，清纯初恋脸型：明亮圆润的无辜鹿眼、精致小巧鼻梁、元气甜美微笑、轻盈空气刘海配利落蓬松高马尾黑棕发，穿着极简贴身纯白短袖棉质T恤、浅灰修身休闲直筒裤和白色运动板鞋",
+                "20yo petite Chinese campus sweet girl (160cm), innocent sparkling deer eyes, fresh youthful sweet smile, delicate nose, light airy bangs with neat fluffy high ponytail in dark brown hair, wearing plain fitted white cotton tee, slim light-gray trousers, and clean white sneakers"
+        ));
+        map.put("sweet_doll", new ModelArchetypeSpec(
+                "sweet_doll", "软萌幼态", "甜系齐刘海 · 159cm", "female",
+                "圆润鹅蛋脸 · 日系漫画齐刘海 · 奶油甜感", "适合日系甜美、洛丽塔/JK学院、泡泡袖与马卡龙色系",
+                "19岁中国软萌甜系幼态少女模特，身高159cm精致娇小比例，圆润饱满的鹅蛋小脸、大而柔和的水灵圆眼、自然卧蚕与甜甜软萌浅笑、精致日系漫画感齐刘海配顺滑黑长直发，穿着极简贴身浅米白短袖针织T恤、浅蓝直筒牛仔裤和极简浅色平底单鞋",
+                "19yo petite cute Chinese doll-like sweet girl (159cm), soft round oval face, big watery sweet eyes, gentle cute smile, neat Japanese-style straight bangs with sleek long dark straight hair, wearing plain fitted cream short-sleeve knit tee, straight light-blue jeans, and minimal light-colored flat shoes"
+        ));
+        map.put("gentle_firstlove", new ModelArchetypeSpec(
+                "gentle_firstlove", "温柔初恋", "鹅蛋脸浅笑 · 166cm", "female",
+                "柔美弯眉 · 锁骨中长微卷 · 温婉邻家", "适合温柔韩系、法式松弛、针织半裙与温柔通勤",
+                "24岁中国温柔邻家初恋感女模特，身高166cm匀称纤细比例，柔和精致的鹅蛋脸、弯弯笑眼与温婉气质、浅栗棕色法式锁骨中长层叠微卷发，穿着极简贴身燕麦米色短袖针织上衣、直筒浅卡其西装裤和极简裸色平底单鞋",
+                "24yo graceful Chinese gentle sister model (166cm), harmonious soft oval face, warm gentle crescent eyes and serene soft smile, chestnut collarbone-length layered soft waves, wearing plain fitted oatmeal knit short-sleeve top, straight light-beige trousers, and minimal nude flats"
+        ));
+        map.put("cool_minimal", new ModelArchetypeSpec(
+                "cool_minimal", "清冷淡颜", "高智骨相 · 170cm", "female",
+                "清冷骨相 · 齐肩黑直发 · 疏离高级感", "适合极简静奢、Clean Fit、黑白灰大衣与智感通勤",
+                "24岁中国清冷高级感淡颜女模特，身高170cm修长高挑比例，清晰立体骨相、疏离淡然的清冷气质、低饱和极简淡妆、利落中分齐肩黑长直发，穿着极简贴身浅花灰圆领短袖T恤、炭黑修身直筒西装裤和黑色极简乐福鞋",
+                "24yo tall lean Chinese minimalist model (170cm), aloof intellectual Qingleng refined bone structure, calm serene neutral expression, low-saturation natural makeup, sleek shoulder-length straight jet-black hair, wearing plain fitted heather-gray tee, slim charcoal trousers, and minimalist black loafers"
+        ));
+        map.put("yujie_kusa", new ModelArchetypeSpec(
+                "yujie_kusa", "酷飒御姐", "英气短发 · 172cm", "female",
+                "立体浓颜 · 利落飒爽短发 · 大女主气场", "适合大女主风衣、皮衣牛仔、利落西装与中性街拍",
+                "26岁中国酷飒短发御姐女模特，身高172cm高挑修长比例，立体英气的精致浓颜五官、飒爽清晰眉眼与自信从容气场、利落层次感齐耳黑色短发，穿着极简贴身纯白修身T恤、黑色高腰直筒裤和极简黑色切尔西短靴",
+                "26yo tall athletic-slim Chinese cool chic Yujie model (172cm), sharp sculpted features, confident poised gaze, chic short layered black bob/wolf haircut, wearing plain fitted crisp white tee, straight black trousers, and minimal black ankle boots"
+        ));
+        map.put("male_salt", new ModelArchetypeSpec(
+                "male_salt", "盐系男模", "清爽少年 · 182cm", "male",
+                "干净清俊 · 顺毛短发 · 日韩少年感", "适合清爽少年感、Clean Fit、衬衫夹克与休闲通勤",
+                "23岁中国盐系清爽男模特，身高182cm修长比例，干净清俊的东亚少年脸型、温和清爽神态、自然顺毛黑色层次短发，穿着极简贴身纯白圆领棉T恤、炭灰色修身直筒长裤和干净纯白板鞋",
+                "23yo tall lean handsome Chinese Yanxi young male model (182cm), clean clear East Asian features, calm pleasant expression, soft natural dark layered short hair, wearing plain fitted crisp white crew-neck tee, slim charcoal trousers, and minimal white sneakers"
+        ));
+        return Collections.unmodifiableMap(map);
+    }
+
+    public AiConfigDto.CustomModelVo generateCustomStudioModel(Long userId, AiConfigDto.GenerateModelRequest req) {
+        AiConfigService.ResolvedAiCredentials creds = aiConfigService.resolveForUser(userId);
+        if (!creds.vtonActive() && !creds.imageActive()) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "尚未配置云端生图或百炼多图通道，请先前往「我的 → 偏好与设置 → AI 模型配置」填写后再生成专属模特");
+        }
+
+        String rawKey = (req != null && req.getArchetype() != null && !req.getArchetype().isBlank())
+                ? req.getArchetype().trim().toLowerCase(Locale.ROOT)
+                : "sweet_pure";
+        ModelArchetypeSpec spec = MODEL_ARCHETYPES.getOrDefault(rawKey, MODEL_ARCHETYPES.get("sweet_pure"));
+        String extra = (req != null && req.getCustomPrompt() != null) ? req.getCustomPrompt().trim() : "";
+
+        String zhPrompt = "商业服装虚拟试穿专用全身棚拍基础模特照（3:4竖构图）。"
+                + spec.zhPromptDesc() + "。"
+                + (extra.isBlank() ? "" : "用户定制细节：" + extra + "。")
+                + "正面直视镜头自然端正站立，双手自然垂放略微离身，从头顶到双脚鞋底完整全身入镜（上下留白充足），"
+                + "100% 纯白无杂质无缝棚拍背景（#FFFFFF），柔和均匀商业漫射光，皮肤与五官真实自然高清摄影质感，无包包道具、无地面深色阴影、无文字水印。";
+
+        String enPrompt = "Commercial fashion virtual try-on full-body studio base model portrait (3:4 vertical). "
+                + spec.enPromptDesc() + ". "
+                + (extra.isBlank() ? "" : "Additional user preference: " + extra + ". ")
+                + "Standing straight facing directly toward the camera in a natural relaxed pose from head to toe with both shoes fully visible, "
+                + "arms relaxed slightly away from torso, 100% solid pure white (#FFFFFF) seamless studio backdrop, even diffused commercial studio lighting, "
+                + "photorealistic crisp portrait, zero bags or props, zero dark floor shadows, zero text or watermarks.";
+
+        byte[] bytes = null;
+        String engineUsed = null;
+        Exception lastErr = null;
+
+        if (creds.vtonActive()) {
+            try {
+                DashScopeVtonClient.VtonResult res = dashScopeVtonClient.generateStudioModelPortrait(
+                        creds.vtonApiKey(), creds.vtonModel(), zhPrompt);
+                if (res != null && res.imageBytes() != null && res.imageBytes().length >= 64) {
+                    bytes = res.imageBytes();
+                    engineUsed = "dashscope/" + res.modelUsed();
+                }
+            } catch (Exception ex) {
+                lastErr = ex;
+                log.warn("Bailian studio model generation failed ({}), trying general image fallback", ex.getMessage());
+            }
+        }
+
+        if (bytes == null && creds.imageActive()) {
+            try {
+                MultimodalLlmClient.GeneratedImageResult gen = llmClient.generateEditorialTryOn(
+                        creds, enPrompt, Collections.emptyList(), "auto");
+                if (gen != null && gen.imageBytes() != null && gen.imageBytes().length >= 64) {
+                    bytes = gen.imageBytes();
+                    String modelName = (creds.imageModel() != null && !creds.imageModel().isBlank())
+                            ? creds.imageModel().trim() : "gpt-image-1";
+                    engineUsed = "image/" + modelName;
+                }
+            } catch (Exception ex) {
+                lastErr = ex;
+                log.warn("General image studio model generation failed: {}", ex.getMessage());
+            }
+        }
+
+        if (bytes == null || bytes.length < 64) {
+            String reason = lastErr != null && lastErr.getMessage() != null ? lastErr.getMessage() : "上游未返回有效图片";
+            throw new BusinessException(ErrorCode.AI_UPSTREAM_ERROR, "AI 生成定制模特失败：" + reason);
+        }
+
+        StorageService.StoredImage stored = storageService.storeGeneratedImageBytes(userId, bytes, "custom_model_" + spec.key());
+        String filename = stored.url().substring(stored.url().lastIndexOf('/') + 1);
+        return toCustomModelVo(userId, filename, spec, engineUsed);
+    }
+
+    public List<AiConfigDto.CustomModelVo> listCustomStudioModels(Long userId) {
+        List<String> files = storageService.listUserCustomModelFilenames(userId);
+        List<AiConfigDto.CustomModelVo> out = new ArrayList<>();
+        for (String filename : files) {
+            ModelArchetypeSpec spec = resolveArchetypeFromFilename(filename);
+            out.add(toCustomModelVo(userId, filename, spec, "custom"));
+        }
+        return out;
+    }
+
+    public void deleteCustomStudioModel(Long userId, String filename) {
+        storageService.deleteUserCustomModel(userId, filename);
+    }
+
+    private ModelArchetypeSpec resolveArchetypeFromFilename(String filename) {
+        String lower = filename != null ? filename.toLowerCase(Locale.ROOT) : "";
+        for (ModelArchetypeSpec spec : MODEL_ARCHETYPES.values()) {
+            if (lower.startsWith("custom_model_" + spec.key() + "_")) {
+                return spec;
+            }
+        }
+        return MODEL_ARCHETYPES.get("sweet_pure");
+    }
+
+    private AiConfigDto.CustomModelVo toCustomModelVo(Long userId, String filename, ModelArchetypeSpec spec, String engineUsed) {
+        String url = "/uploads/user_" + userId + "/" + filename;
+        return AiConfigDto.CustomModelVo.builder()
+                .id(url)
+                .filename(filename)
+                .archetype(spec.key())
+                .label(spec.label())
+                .shortTag(spec.shortTag())
+                .gender(spec.gender())
+                .faceVibe(spec.faceVibe())
+                .fitFor(spec.fitFor())
+                .imageUrl(url)
+                .engineUsed(engineUsed)
                 .build();
     }
 

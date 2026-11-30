@@ -12,6 +12,7 @@ RUN NODE_OPTIONS="--max-old-space-size=2048" pnpm build
 
 # Stage 2: Lightweight Nginx 1.27 Alpine (~10MB RSS)
 FROM nginx:1.27-alpine
+RUN sed -i 's/application\/javascript.*js;/application\/javascript js mjs;/g' /etc/nginx/mime.types
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=builder /build/dist /usr/share/nginx/html
 

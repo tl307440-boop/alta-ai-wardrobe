@@ -4,6 +4,8 @@ import type {
   AiTestResult,
   AuthResponse,
   CollageNode,
+  CustomStudioModel,
+  FlatLayReconstructResult,
   HistoryRecord,
   InspirationAnalyzeResult,
   InspoFeedResponse,
@@ -111,6 +113,11 @@ export const aiConfigApi = {
     );
   },
   clearModelReference: () => unwrap<AiModelConfig>(http.delete('/ai-config/model-reference')),
+  listCustomModels: () => unwrap<CustomStudioModel[]>(http.get('/ai-config/custom-models')),
+  generateCustomModel: (payload: { archetype: string; customPrompt?: string }) =>
+    unwrap<CustomStudioModel>(http.post('/ai-config/custom-models/generate', payload, { timeout: 150000 })),
+  deleteCustomModel: (filename: string) =>
+    unwrap<void>(http.delete(`/ai-config/custom-models/${encodeURIComponent(filename)}`)),
 };
 
 export const weatherApi = {
@@ -142,6 +149,13 @@ export const visionApi = {
     unwrap<StoredItemImage>(
       http.post('/vision/store-item-image', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
+      })
+    ),
+  reconstructFlatLay: (formData: FormData) =>
+    unwrap<FlatLayReconstructResult>(
+      http.post('/vision/reconstruct-flatlay', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 150000,
       })
     ),
   analyzeInspiration: (formData: FormData) =>

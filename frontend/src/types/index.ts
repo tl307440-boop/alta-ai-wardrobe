@@ -424,6 +424,27 @@ export interface StoredItemImage {
   cutoutFallback: boolean;
 }
 
+export interface FlatLayReconstructResult {
+  studioImageUrl: string;
+  whiteBgImageUrl: string;
+  transparentCutout: boolean;
+  engineUsed: string;
+  notice?: string;
+}
+
+export interface CustomStudioModel {
+  id: string;
+  filename: string;
+  archetype: string;
+  label: string;
+  shortTag: string;
+  gender: 'female' | 'male' | string;
+  faceVibe: string;
+  fitFor: string;
+  imageUrl: string;
+  engineUsed?: string;
+}
+
 export interface InspirationItemMatch {
   slotLabel: string;
   name: string;
