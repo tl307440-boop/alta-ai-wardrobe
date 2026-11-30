@@ -142,4 +142,27 @@ public class AiConfigDto {
         private String message;
         private List<ChannelTestResult> channels;
     }
+
+    @Data
+    public static class GenerateModelRequest {
+        private String archetype = "sweet_pure";
+        private String customPrompt;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class CustomModelVo {
+        private String id;
+        private String filename;
+        private String archetype;
+        private String label;
+        private String shortTag;
+        private String gender;
+        private String faceVibe;
+        private String fitFor;
+        private String imageUrl;
+        private String engineUsed;
+    }
 }

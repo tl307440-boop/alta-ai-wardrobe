@@ -40,6 +40,22 @@ public class VisionController {
         return Result.ok(visionService.storeItemImage(UserContextHolder.getUserId(), file, cutoutFile));
     }
 
+    /** Reconstructs one worn/occluded garment into a centered pure-white studio flat-lay cutout (Try-Off). */
+    @PostMapping("/reconstruct-flatlay")
+    public Result<VisionDto.FlatLayReconstructVo> reconstructFlatLay(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "cropFile", required = false) MultipartFile cropFile,
+            @RequestParam(value = "cutoutFile", required = false) MultipartFile cutoutFile,
+            @RequestParam("name") String name,
+            @RequestParam(value = "category", defaultValue = "top") String category,
+            @RequestParam(value = "color", required = false) String color,
+            @RequestParam(value = "material", required = false) String material,
+            @RequestParam(value = "styleTags", required = false) String styleTags,
+            @RequestParam(value = "removeWhiteBg", defaultValue = "true") boolean removeWhiteBg) {
+        return Result.ok(visionService.reconstructGarmentFlatLay(
+                UserContextHolder.getUserId(), file, cropFile, cutoutFile, name, category, color, material, styleTags, removeWhiteBg));
+    }
+
     @PostMapping("/analyze-inspiration")
     public Result<VisionDto.InspirationAnalyzeVo> analyzeInspiration(
             @RequestParam(value = "file", required = false) MultipartFile file,

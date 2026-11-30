@@ -61,7 +61,8 @@ public class DashScopeVtonClient {
         }
         String trimmed = raw.trim().toLowerCase(Locale.ROOT);
         return switch (trimmed) {
-            case "qwen-image-2.1-pro", "qwen-image-2.1-turbo", "qwen-image-3.0-pro", "wan2.7-image-pro" -> trimmed;
+            case "qwen-image-2.1-pro", "qwen-image-2.1-turbo", "qwen-image-3.0-pro",
+                    "qwen-image-edit-max", "qwen-image-edit-plus", "wan2.7-image-pro" -> trimmed;
             default -> DEFAULT_MODEL;
         };
     }
@@ -165,6 +166,177 @@ public class DashScopeVtonClient {
             throw ex;
         } catch (Exception ex) {
             throw new IllegalStateException("阿里云百炼 VTON 调用异常: " + ex.getMessage(), ex);
+        }
+    }
+
+    /**
+     * Extracts & reconstructs a single worn garment into a clean centered studio flat-lay e-commerce image
+     * using Bailian's active multimodal image-generation endpoint (qwen-image-2.1/3.0 / wan2.7-image-pro).
+     */
+    public VtonResult runGarmentFlatLayExtraction(String apiKey,
+                                                  String model,
+                                                  List<String> referenceDataUris,
+                                                  String prompt) {
+        return runGarmentFlatLayExtraction(apiKey, model, referenceDataUris, prompt, "garment", "default");
+    }
+
+    public VtonResult runGarmentFlatLayExtraction(String apiKey,
+                                                  String model,
+                                                  List<String> referenceDataUris,
+                                                  String prompt,
+                                                  String itemLabel,
+                                                  String refMode) {
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new IllegalArgumentException("百炼多图编辑 API Key 不能为空");
+        }
+        List<String> validUris = referenceDataUris == null ? List.of() : referenceDataUris.stream()
+                .filter(u -> u != null && !u.isBlank())
+                .limit(3)
+                .toList();
+        if (validUris.isEmpty()) {
+            throw new IllegalArgumentException("缺少用于棚拍重建的原始穿搭图片");
+        }
+
+        String modelName = normalizeModel(model);
+        String base = trimSlash(dashscopeBaseUrl);
+        String endpoint = base + "/api/v1/services/aigc/multimodal-generation/generation";
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(Math.max(2000L, connectTimeoutMs)))
+                .build();
+
+        try {
+            List<Map<String, Object>> contentList = new ArrayList<>();
+            for (String uri : validUris) {
+                contentList.add(Map.of("image", uri.trim()));
+            }
+            contentList.add(Map.of("text", prompt == null ? "" : prompt.trim()));
+
+            Map<String, Object> message = new LinkedHashMap<>();
+            message.put("role", "user");
+            message.put("content", contentList);
+
+            Map<String, Object> parameters = new LinkedHashMap<>();
+            parameters.put("n", 1);
+            parameters.put("size", "1024*1024");
+            parameters.put("watermark", false);
+            if (modelName.startsWith("qwen-image-")) {
+                parameters.put("prompt_extend", false);
+            } else if (modelName.startsWith("wan2.7-")) {
+                parameters.put("enable_sequential", false);
+            }
+
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("model", modelName);
+            payload.put("input", Map.of("messages", List.of(message)));
+            payload.put("parameters", parameters);
+
+            String body = objectMapper.writeValueAsString(payload);
+            long requestTimeoutMs = Math.max(30_000L, Math.min(maxWaitMs, 180_000L));
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(endpoint))
+                    .timeout(Duration.ofMillis(requestTimeoutMs))
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", "Bearer " + apiKey.trim())
+                    .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                    .build();
+
+            HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                throw new IllegalStateException("百炼棚拍单品重建失败 HTTP " + resp.statusCode() + ": " + abbreviate(resp.body(), 240));
+            }
+
+            JsonNode root = objectMapper.readTree(resp.body());
+            String errCode = root.path("code").asText("");
+            if (!errCode.isBlank()) {
+                throw new IllegalStateException("百炼返回错误 [" + errCode + "]: " + root.path("message").asText(""));
+            }
+
+            String requestId = root.path("request_id").asText("");
+            String remoteImageUrl = extractImageUrl(root);
+            if (remoteImageUrl.isBlank()) {
+                throw new IllegalStateException("百炼响应未包含成图 URL: " + abbreviate(resp.body(), 240));
+            }
+
+            byte[] bytes = downloadOrDecodeImage(client, remoteImageUrl);
+            log.info("DashScope flat-lay extraction completed: model={}, requestId={}, item={}, refMode={}, refs={}, bytes={}",
+                    modelName, requestId, itemLabel, refMode, validUris.size(), bytes.length);
+            return new VtonResult(bytes, remoteImageUrl, requestId, modelName);
+        } catch (IllegalStateException | IllegalArgumentException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException("阿里云百炼棚拍单品重建调用异常: " + ex.getMessage(), ex);
+        }
+    }
+
+    /**
+     * Generates a pure-white studio full-body portrait model (3:4) for virtual try-on via Bailian text-to-image.
+     */
+    public VtonResult generateStudioModelPortrait(String apiKey, String model, String prompt) {
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new IllegalArgumentException("百炼生图 API Key 不能为空");
+        }
+        String modelName = normalizeModel(model);
+        String base = trimSlash(dashscopeBaseUrl);
+        String endpoint = base + "/api/v1/services/aigc/multimodal-generation/generation";
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(Math.max(2000L, connectTimeoutMs)))
+                .build();
+
+        try {
+            Map<String, Object> message = new LinkedHashMap<>();
+            message.put("role", "user");
+            message.put("content", List.of(Map.of("text", prompt == null ? "" : prompt.trim())));
+
+            Map<String, Object> parameters = new LinkedHashMap<>();
+            parameters.put("n", 1);
+            parameters.put("size", "960*1280");
+            parameters.put("watermark", false);
+            if (modelName.startsWith("qwen-image-")) {
+                parameters.put("prompt_extend", false);
+            } else if (modelName.startsWith("wan2.7-")) {
+                parameters.put("enable_sequential", false);
+            }
+
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("model", modelName);
+            payload.put("input", Map.of("messages", List.of(message)));
+            payload.put("parameters", parameters);
+
+            String body = objectMapper.writeValueAsString(payload);
+            long requestTimeoutMs = Math.max(30_000L, Math.min(maxWaitMs, 180_000L));
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(endpoint))
+                    .timeout(Duration.ofMillis(requestTimeoutMs))
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", "Bearer " + apiKey.trim())
+                    .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                    .build();
+
+            HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                throw new IllegalStateException("百炼棚拍模特生成失败 HTTP " + resp.statusCode() + ": " + abbreviate(resp.body(), 240));
+            }
+
+            JsonNode root = objectMapper.readTree(resp.body());
+            String errCode = root.path("code").asText("");
+            if (!errCode.isBlank()) {
+                throw new IllegalStateException("百炼返回错误 [" + errCode + "]: " + root.path("message").asText(""));
+            }
+
+            String requestId = root.path("request_id").asText("");
+            String remoteImageUrl = extractImageUrl(root);
+            if (remoteImageUrl.isBlank()) {
+                throw new IllegalStateException("百炼响应未包含成图 URL: " + abbreviate(resp.body(), 240));
+            }
+
+            byte[] bytes = downloadOrDecodeImage(client, remoteImageUrl);
+            log.info("DashScope studio model portrait completed: model={}, requestId={}, bytes={}",
+                    modelName, requestId, bytes.length);
+            return new VtonResult(bytes, remoteImageUrl, requestId, modelName);
+        } catch (IllegalStateException | IllegalArgumentException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException("阿里云百炼棚拍模特生成调用异常: " + ex.getMessage(), ex);
         }
     }
 

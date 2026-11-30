@@ -1740,12 +1740,13 @@ public class OutfitRecommendationService {
             );
             try {
                 String personAssetUrl;
-                if (requestedPreset.startsWith("/alta/models/")) {
+                String userUploadPrefix = "/uploads/user_" + userId + "/";
+                if (requestedPreset.startsWith("/alta/models/") || requestedPreset.startsWith(userUploadPrefix)) {
                     personAssetUrl = requestedPreset;
                 } else if (wantRef && creds.modelReferenceUrl() != null && !creds.modelReferenceUrl().isBlank()) {
                     personAssetUrl = creds.modelReferenceUrl();
                 } else {
-                    personAssetUrl = "/alta/models/female-1.jpg";
+                    personAssetUrl = "/alta/models/female-sweet.jpg";
                 }
 
                 String personDataUri = storageService.prepareVtonBase64DataUri(userId, personAssetUrl, effectivePublicBase);
@@ -1939,8 +1940,9 @@ public class OutfitRecommendationService {
             }
         }
 
-        // If VTON fell back and user picked a standard model preset, attach that preset to general /images/edits too
-        if (!usedRefPhoto && requestedPreset.startsWith("/alta/models/")) {
+        // If VTON fell back and user picked a standard or custom AI model preset, attach that preset to general /images/edits too
+        String userPresetPrefix = "/uploads/user_" + userId + "/";
+        if (!usedRefPhoto && (requestedPreset.startsWith("/alta/models/") || requestedPreset.startsWith(userPresetPrefix))) {
             StorageService.StoredImage presetImg = storageService.readGarmentImageForAi(userId, requestedPreset);
             if (presetImg != null) {
                 refInputs.add(0, new MultimodalLlmClient.ReferenceImageInput("model_reference.jpg", presetImg.mimeType(), presetImg.bytes()));

@@ -625,6 +625,94 @@ public class MultimodalLlmClient {
         return callVisionForJson(creds, systemPrompt, userText, garmentImageDataUris);
     }
 
+    public record FlatLayVisualAnchor(
+            String exactItem,
+            String silhouetteAndCut,
+            String fabricAndColor,
+            String keyDetails,
+            String mustExclude
+    ) {}
+
+    /**
+     * Fast single-attempt VLM visual anchor extraction for flat-lay reconstruction.
+     * Strictly inspects ONLY the isolated target image to lock neckline, sleeve cut, seams,
+     * fabric texture, color shade, and exclusion rules before calling the image edit model.
+     */
+    public FlatLayVisualAnchor describeGarmentForFlatLay(AiConfigService.ResolvedAiCredentials creds,
+                                                         String targetImageDataUri,
+                                                         String name,
+                                                         String categoryLabel,
+                                                         String color,
+                                                         boolean isCleanCutout) {
+        if (creds == null || !creds.visionActive()
+                || creds.visionModel() == null || creds.visionModel().isBlank()
+                || targetImageDataUri == null || targetImageDataUri.isBlank()) {
+            return null;
+        }
+        String systemPrompt = """
+                你是资深电商服装修图视觉总监。你将收到一张单品参考图，请严格基于图片中真实可见的像素细节，为后续“AI 平整棚拍图修复”提取精确的款式锁定说明，禁止臆造图中不存在的设计。仅返回合法 JSON，禁止输出 Markdown 围栏：
+                {
+                  "exactItem": "藕粉色一字肩双层露肩连衣裙",
+                  "silhouetteAndCut": "一字肩大领口、胸前双层荷叶边披肩层、宽松垂坠短袖、收腰抽褶与自然垂坠下摆，前片光滑无竖向中缝或压褶",
+                  "fabricAndColor": "低饱和雾霾藕粉色轻薄哑光垂坠雪纺/棉麻混纺，纯色无印花",
+                  "keyDetails": "双层露肩荷叶边、腰部细密抽褶、自然软垂质感",
+                  "mustExclude": "禁止改成圆领、禁止增加正中竖缝或压褶、禁止出现项链、包袋、人体皮肤或背景杂物"
+                }
+                规则：
+                1. 必须精确描述领型（一字肩/露肩/V领/圆领/方领/翻领/吊带/无领）、袖型、衣长/裙长/裤型、前片是否光滑无中缝或有无门襟纽扣拉链；若是包袋/鞋靴/首饰则精确描述包型、肩带、流苏、五金扣饰或珠串材质；
+                2. 严格忠实原图色彩深浅与纯色/印花/格纹/条纹状态，不要脑补图案；
+                3. mustExclude 明确指出必须剔除或严禁脑补的元素（如相邻衣物、项链、人像皮肤、错误的领型或多余缝线）。
+                """;
+        StringBuilder userText = new StringBuilder();
+        userText.append(isCleanCutout
+                ? "这是一张已经抠出的单品本体图。"
+                : "这是一张包含目标单品的局部裁切图，请只聚焦于目标单品本身，忽略周围皮肤、背景及其他衣物。");
+        userText.append("目标品类：").append(categoryLabel != null ? categoryLabel : "服装");
+        if (name != null && !name.isBlank()) userText.append("，识别名：").append(name);
+        if (color != null && !color.isBlank()) userText.append("，参考色系：").append(color);
+        userText.append("。请输出严格 JSON 视觉锚定描述。");
+
+        try {
+            List<Map<String, Object>> userContent = List.of(
+                    Map.of("type", "text", "text", userText.toString()),
+                    Map.of("type", "image_url", "image_url", Map.of("url", targetImageDataUri))
+            );
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("model", creds.visionModel());
+            body.put("temperature", 0.1);
+            body.put("max_tokens", 900);
+            body.put("messages", List.of(
+                    Map.of("role", "system", "content", systemPrompt),
+                    Map.of("role", "user", "content", userContent)
+            ));
+            String visionBaseUrl = (creds.visionBaseUrl() != null && !creds.visionBaseUrl().isBlank())
+                    ? creds.visionBaseUrl() : creds.baseUrl();
+            String visionApiKey = (creds.visionApiKey() != null && !creds.visionApiKey().isBlank())
+                    ? creds.visionApiKey() : creds.apiKey();
+
+            String content = sendChatCompletion(visionBaseUrl, visionApiKey, body, 18_000L);
+            String cleaned = extractJsonObject(content);
+            if (cleaned == null || cleaned.isBlank()) {
+                log.warn("Flat-lay visual grounding skipped: non-JSON reply ({})",
+                        content != null ? content.substring(0, Math.min(120, content.length())) : "null");
+                return null;
+            }
+            JsonNode node = objectMapper.readTree(cleaned);
+            String exactItem = node.path("exactItem").asText("").trim();
+            String silhouette = node.path("silhouetteAndCut").asText("").trim();
+            String fabric = node.path("fabricAndColor").asText("").trim();
+            String details = node.path("keyDetails").asText("").trim();
+            String exclude = node.path("mustExclude").asText("").trim();
+            if (exactItem.isBlank() && silhouette.isBlank() && fabric.isBlank() && details.isBlank() && exclude.isBlank()) {
+                return null;
+            }
+            return new FlatLayVisualAnchor(exactItem, silhouette, fabric, details, exclude);
+        } catch (Exception e) {
+            log.warn("Flat-lay visual grounding skipped: {}", e.getMessage());
+            return null;
+        }
+    }
+
     /**
      * Converts raw garment image bytes to a compact data URI suitable for VLM inspection.
      * Large PNG/JPGs are resized to <= 512px JPEG; compact WebP files are passed through directly.
@@ -768,6 +856,45 @@ public class MultimodalLlmClient {
             }
         }
         return sendImagesGenerationsSmart(imageBaseUrl, imageApiKey, model, prompt, size, quality);
+    }
+
+    /**
+     * Generates a Try-Off studio flat-lay garment image conditioned strictly on reference photo(s).
+     * Tries OpenAI-compatible /images/edits first; falls back to /chat/completions streaming image-edit
+     * when the relay does not expose /images/edits. Never falls back to unconditioned text-only generation.
+     */
+    public GeneratedImageResult generateFlatLayGarment(AiConfigService.ResolvedAiCredentials creds,
+                                                       String prompt,
+                                                       List<ReferenceImageInput> referenceImages) throws Exception {
+        String model = (creds.imageModel() != null && !creds.imageModel().isBlank())
+                ? creds.imageModel().trim() : "gpt-image-1";
+        List<ReferenceImageInput> optimizedRefs = new ArrayList<>();
+        if (referenceImages != null) {
+            for (ReferenceImageInput ref : referenceImages) {
+                if (ref != null && ref.bytes() != null && ref.bytes().length > 0) {
+                    optimizedRefs.add(compressReferenceImage(ref, 768));
+                }
+            }
+        }
+        if (optimizedRefs.isEmpty()) {
+            throw new IllegalArgumentException("缺少用于棚拍重建的服装参考图");
+        }
+
+        String imageBaseUrl = (creds.imageBaseUrl() != null && !creds.imageBaseUrl().isBlank())
+                ? creds.imageBaseUrl() : creds.baseUrl();
+        String imageApiKey = (creds.imageApiKey() != null && !creds.imageApiKey().isBlank())
+                ? creds.imageApiKey() : creds.apiKey();
+
+        try {
+            return sendImagesEditsSmart(imageBaseUrl, imageApiKey, model, prompt, optimizedRefs, "1024x1024", null);
+        } catch (Exception firstErr) {
+            String msg = Objects.toString(firstErr.getMessage(), "");
+            if (isTimeoutError(firstErr, msg)) {
+                throw firstErr;
+            }
+            log.warn("Upstream /images/edits failed for flat-lay reconstruction ({}), trying /chat/completions image stream", msg);
+            return sendChatStreamImage(imageBaseUrl, imageApiKey, model, prompt, optimizedRefs);
+        }
     }
 
     private boolean isTimeoutError(Exception e, String msg) {

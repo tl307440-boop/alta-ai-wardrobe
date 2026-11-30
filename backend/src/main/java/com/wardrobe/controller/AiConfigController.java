@@ -5,11 +5,14 @@ import com.wardrobe.model.dto.AiConfigDto;
 import com.wardrobe.security.UserContextHolder;
 import com.wardrobe.service.AiConfigService;
 import com.wardrobe.service.StorageService;
+import com.wardrobe.service.VisionRecognitionService;
 import com.wardrobe.service.client.MultimodalLlmClient;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
+
+import java.util.List;
 
 @RestController
 @RequestMapping("/api/ai-config")
@@ -18,6 +21,7 @@ public class AiConfigController {
     private final AiConfigService aiConfigService;
     private final MultimodalLlmClient llmClient;
     private final StorageService storageService;
+    private final VisionRecognitionService visionRecognitionService;
 
     @GetMapping
     public Result<AiConfigDto.ConfigVo> get() {
@@ -46,5 +50,23 @@ public class AiConfigController {
     public Result<AiConfigDto.ConfigVo> clearModelReference() {
         return Result.ok("已清除模特参考图",
                 aiConfigService.updateModelReference(UserContextHolder.getUserId(), null));
+    }
+
+    @GetMapping("/custom-models")
+    public Result<List<AiConfigDto.CustomModelVo>> listCustomModels() {
+        return Result.ok(visionRecognitionService.listCustomStudioModels(UserContextHolder.getUserId()));
+    }
+
+    @PostMapping("/custom-models/generate")
+    public Result<AiConfigDto.CustomModelVo> generateCustomModel(
+            @RequestBody(required = false) AiConfigDto.GenerateModelRequest req) {
+        return Result.ok("专属棚拍试穿模特已生成并保存",
+                visionRecognitionService.generateCustomStudioModel(UserContextHolder.getUserId(), req));
+    }
+
+    @DeleteMapping("/custom-models/{filename}")
+    public Result<Void> deleteCustomModel(@PathVariable String filename) {
+        visionRecognitionService.deleteCustomStudioModel(UserContextHolder.getUserId(), filename);
+        return Result.ok("已移除该定制模特", null);
     }
 }

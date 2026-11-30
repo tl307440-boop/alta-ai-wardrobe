@@ -56,6 +56,8 @@ public class StorageService {
 
     public record StoredImage(String url, String mimeType, byte[] bytes) {}
 
+    public record StudioMattingResult(byte[] pngBytes, boolean succeeded) {}
+
     private record ValidatedImage(byte[] bytes, String ext, String mimeType) {}
 
     private ValidatedImage validate(MultipartFile file) {
@@ -140,6 +142,54 @@ public class StorageService {
             return new StoredImage(publicUrl, mimeType, bytes);
         } catch (IOException e) {
             throw new BusinessException(ErrorCode.INTERNAL_ERROR, "保存生成的预览图片失败");
+        }
+    }
+
+    /**
+     * Lists user-owned custom studio model filenames saved under /uploads/user_{userId}/custom_model_*
+     * sorted newest first (strictly tenant-isolated).
+     */
+    public java.util.List<String> listUserCustomModelFilenames(Long userId) {
+        Path userDir = rootDir.resolve("user_" + userId).normalize();
+        if (!userDir.startsWith(rootDir) || !Files.exists(userDir) || !Files.isDirectory(userDir)) {
+            return java.util.Collections.emptyList();
+        }
+        try (java.util.stream.Stream<Path> stream = Files.list(userDir)) {
+            return stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().matches("^custom_model_[a-zA-Z0-9._-]+\\.(jpg|jpeg|png|webp)$"))
+                    .sorted((a, b) -> {
+                        try {
+                            return Files.getLastModifiedTime(b).compareTo(Files.getLastModifiedTime(a));
+                        } catch (IOException e) {
+                            return b.getFileName().toString().compareTo(a.getFileName().toString());
+                        }
+                    })
+                    .map(p -> p.getFileName().toString())
+                    .toList();
+        } catch (IOException e) {
+            return java.util.Collections.emptyList();
+        }
+    }
+
+    /**
+     * Deletes a single user-owned custom model file (strict prefix + path traversal guard).
+     */
+    public boolean deleteUserCustomModel(Long userId, String filename) {
+        if (filename == null || filename.isBlank()
+                || !filename.matches("^custom_model_[a-zA-Z0-9._-]+$")
+                || filename.contains("..")) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "非法的自定义模特文件名");
+        }
+        Path userDir = rootDir.resolve("user_" + userId).normalize();
+        Path resolved = userDir.resolve(filename).normalize();
+        if (!resolved.startsWith(userDir)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "无权删除非当前用户的模特资产");
+        }
+        try {
+            return Files.deleteIfExists(resolved);
+        } catch (IOException e) {
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR, "删除自定义模特图片失败");
         }
     }
 
@@ -407,6 +457,335 @@ public class StorageService {
         } catch (Exception e) {
             throw new IllegalStateException("转换百炼 VTON 兼容 JPG 图片失败：" + e.getMessage(), e);
         }
+    }
+
+    public record ConditioningJpeg(byte[] bytes, boolean hasTransparency, boolean usedGrayBackdrop) {}
+
+    /**
+     * Converts raw garment/photo bytes into a clean white-backdrop JPEG (<= 1280px) suitable for
+     * AI image-edit conditioning or white-backdrop studio persistence.
+     */
+    public byte[] toCompactStudioJpeg(byte[] rawBytes) {
+        return toWhiteBackdropJpegBytes(rawBytes, 384, 1280, 0.90f, "flatlay");
+    }
+
+    /**
+     * Prepares a single-target conditioning JPEG for flat-lay reconstruction.
+     * Transparent cutouts are tightly cropped to their opaque silhouette, centered with 12% margin,
+     * and placed on neutral light-gray (#E4E7EB) if the garment is light/white (avgLum >= 195)
+     * so white clothes stay sharp and visible, or pure white (#FFFFFF) otherwise.
+     */
+    public ConditioningJpeg toCutoutConditioningJpeg(byte[] rawBytes) {
+        try {
+            BufferedImage src = ImageIO.read(new ByteArrayInputStream(rawBytes));
+            if (src == null || src.getWidth() < 2 || src.getHeight() < 2) {
+                throw new IllegalStateException("无法解码待重建单品图片");
+            }
+
+            int w = src.getWidth();
+            int h = src.getHeight();
+            int total = w * h;
+            boolean hasAlphaChannel = src.getColorModel().hasAlpha();
+
+            if (hasAlphaChannel) {
+                int[] argb = src.getRGB(0, 0, w, h, null, 0, w);
+                int transparentCount = 0;
+                int minX = w, minY = h, maxX = -1, maxY = -1;
+                double lumSum = 0.0;
+                int opaqueCount = 0;
+
+                for (int y = 0; y < h; y++) {
+                    int row = y * w;
+                    for (int x = 0; x < w; x++) {
+                        int px = argb[row + x];
+                        int alpha = (px >>> 24) & 0xFF;
+                        if (alpha < 200) {
+                            transparentCount++;
+                        }
+                        if (alpha >= 40) {
+                            if (x < minX) minX = x;
+                            if (x > maxX) maxX = x;
+                            if (y < minY) minY = y;
+                            if (y > maxY) maxY = y;
+                        }
+                        if (alpha >= 180) {
+                            int r = (px >> 16) & 0xFF;
+                            int g = (px >> 8) & 0xFF;
+                            int b = px & 0xFF;
+                            lumSum += 0.299 * r + 0.587 * g + 0.114 * b;
+                            opaqueCount++;
+                        }
+                    }
+                }
+
+                if ((double) transparentCount / Math.max(1, total) > 0.03 && maxX > minX && maxY > minY) {
+                    int fgW = maxX - minX + 1;
+                    int fgH = maxY - minY + 1;
+                    double avgLum = opaqueCount > 0 ? lumSum / opaqueCount : 128.0;
+                    boolean usedGray = opaqueCount > 0 && avgLum >= 195.0;
+                    Color backdrop = usedGray ? new Color(228, 231, 235) : Color.WHITE;
+
+                    int minDim = 512;
+                    int maxDimLimit = 1024;
+                    int maxFg = Math.max(fgW, fgH);
+                    double scale = 1.0;
+                    if (maxFg > maxDimLimit) {
+                        scale = (double) maxDimLimit / maxFg;
+                    } else if (maxFg < minDim) {
+                        scale = (double) minDim / maxFg;
+                    }
+                    int drawW = Math.max(1, (int) Math.round(fgW * scale));
+                    int drawH = Math.max(1, (int) Math.round(fgH * scale));
+                    int pad = Math.max(24, (int) Math.round(Math.max(drawW, drawH) * 0.12));
+                    int canvasW = Math.min(maxDimLimit + 256, Math.max(384, drawW + pad * 2));
+                    int canvasH = Math.min(maxDimLimit + 256, Math.max(384, drawH + pad * 2));
+                    int drawX = (canvasW - drawW) / 2;
+                    int drawY = (canvasH - drawH) / 2;
+
+                    BufferedImage canvas = new BufferedImage(canvasW, canvasH, BufferedImage.TYPE_INT_RGB);
+                    Graphics2D g = canvas.createGraphics();
+                    g.setColor(backdrop);
+                    g.fillRect(0, 0, canvasW, canvasH);
+                    g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                    g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+                    g.drawImage(src, drawX, drawY, drawX + drawW, drawY + drawH, minX, minY, maxX + 1, maxY + 1, null);
+                    g.dispose();
+
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");
+                    ImageWriter writer = writers.next();
+                    try (MemoryCacheImageOutputStream out = new MemoryCacheImageOutputStream(baos)) {
+                        ImageWriteParam param = writer.getDefaultWriteParam();
+                        param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+                        param.setCompressionQuality(0.92f);
+                        writer.setOutput(out);
+                        writer.write(null, new IIOImage(canvas, null, null), param);
+                    } finally {
+                        writer.dispose();
+                    }
+                    return new ConditioningJpeg(baos.toByteArray(), true, usedGray);
+                }
+            }
+
+            byte[] fallbackBytes = toWhiteBackdropJpegBytes(rawBytes, 448, 1024, 0.90f, "flatlay");
+            return new ConditioningJpeg(fallbackBytes, false, false);
+        } catch (BusinessException be) {
+            throw be;
+        } catch (Exception e) {
+            throw new IllegalStateException("转换单品棚拍条件参考图失败：" + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Pure-JDK white-studio background matting for AI-generated flat-lay garment photos.
+     * Uses 4-connected border flood-fill with a strict white-garment safety guard, soft 8-neighbor
+     * edge feathering, and tight bounding-box trimming with 6% transparent padding.
+     */
+    public StudioMattingResult removePureWhiteStudioBackground(byte[] rawBytes) {
+        if (rawBytes == null || rawBytes.length < 12) {
+            return new StudioMattingResult(null, false);
+        }
+        try {
+            BufferedImage src = ImageIO.read(new ByteArrayInputStream(rawBytes));
+            if (src == null || src.getWidth() < 32 || src.getHeight() < 32) {
+                return new StudioMattingResult(null, false);
+            }
+            int w = src.getWidth();
+            int h = src.getHeight();
+            int total = w * h;
+            int[] rgb = src.getRGB(0, 0, w, h, null, 0, w);
+
+            int lumThreshold = 244;
+            int maxChromaDiff = 14;
+            boolean[] bgMask = floodFillBorderWhite(rgb, w, h, lumThreshold, maxChromaDiff);
+            double fgRatio = computeForegroundRatio(bgMask, total);
+
+            // Safety guard: if flood-fill leaked into a pure-white shirt, retry with stricter near-white tolerance
+            if (fgRatio < 0.06) {
+                lumThreshold = 250;
+                maxChromaDiff = 6;
+                bgMask = floodFillBorderWhite(rgb, w, h, lumThreshold, maxChromaDiff);
+                fgRatio = computeForegroundRatio(bgMask, total);
+            }
+
+            // Still leaked or backdrop wasn't actually pure white — keep crisp white studio photo intact
+            if (fgRatio < 0.06 || fgRatio > 0.96) {
+                return new StudioMattingResult(null, false);
+            }
+
+            int[] argb = new int[total];
+            int minX = w;
+            int minY = h;
+            int maxX = -1;
+            int maxY = -1;
+
+            int featherLum = lumThreshold - 22;
+            int featherChroma = maxChromaDiff + 12;
+
+            for (int y = 0; y < h; y++) {
+                int row = y * w;
+                for (int x = 0; x < w; x++) {
+                    int idx = row + x;
+                    int px = rgb[idx];
+                    if (bgMask[idx]) {
+                        argb[idx] = px & 0x00FFFFFF;
+                        continue;
+                    }
+                    int r = (px >> 16) & 0xFF;
+                    int g = (px >> 8) & 0xFF;
+                    int b = px & 0xFF;
+                    int alpha = 255;
+
+                    if (isAdjacentToBackground(bgMask, w, h, x, y)) {
+                        int minC = Math.min(r, Math.min(g, b));
+                        int maxC = Math.max(r, Math.max(g, b));
+                        int chroma = maxC - minC;
+                        if (minC >= featherLum && chroma <= featherChroma) {
+                            double t = Math.max(0.0, Math.min(1.0, (double) (255 - minC) / Math.max(1, 255 - featherLum)));
+                            double smooth = t * t * (3.0 - 2.0 * t);
+                            alpha = (int) Math.round(smooth * 255.0);
+                        }
+                    }
+
+                    argb[idx] = (alpha << 24) | (px & 0x00FFFFFF);
+                    if (alpha > 20) {
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+
+            if (maxX <= minX || maxY <= minY) {
+                return new StudioMattingResult(null, false);
+            }
+
+            int fgW = maxX - minX + 1;
+            int fgH = maxY - minY + 1;
+            int pad = Math.max(8, (int) Math.round(Math.max(fgW, fgH) * 0.06));
+            int outW = fgW + pad * 2;
+            int outH = fgH + pad * 2;
+
+            BufferedImage fullArgb = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+            fullArgb.setRGB(0, 0, w, h, argb, 0, w);
+
+            BufferedImage trimmed = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g2 = trimmed.createGraphics();
+            g2.setComposite(AlphaComposite.Src);
+            g2.drawImage(fullArgb, pad, pad, pad + fgW, pad + fgH, minX, minY, maxX + 1, maxY + 1, null);
+            g2.dispose();
+
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            ImageIO.write(trimmed, "png", baos);
+            byte[] pngBytes = baos.toByteArray();
+            if (pngBytes.length < 64) {
+                return new StudioMattingResult(null, false);
+            }
+            return new StudioMattingResult(pngBytes, true);
+        } catch (Exception e) {
+            return new StudioMattingResult(null, false);
+        }
+    }
+
+    private boolean[] floodFillBorderWhite(int[] rgb, int w, int h, int lumThreshold, int maxChromaDiff) {
+        int total = w * h;
+        boolean[] bg = new boolean[total];
+        int[] queue = new int[total];
+        int head = 0;
+        int tail = 0;
+
+        for (int x = 0; x < w; x++) {
+            int topIdx = x;
+            if (!bg[topIdx] && isNearWhitePixel(rgb[topIdx], lumThreshold, maxChromaDiff)) {
+                bg[topIdx] = true;
+                queue[tail++] = topIdx;
+            }
+            int botIdx = (h - 1) * w + x;
+            if (!bg[botIdx] && isNearWhitePixel(rgb[botIdx], lumThreshold, maxChromaDiff)) {
+                bg[botIdx] = true;
+                queue[tail++] = botIdx;
+            }
+        }
+        for (int y = 1; y < h - 1; y++) {
+            int leftIdx = y * w;
+            if (!bg[leftIdx] && isNearWhitePixel(rgb[leftIdx], lumThreshold, maxChromaDiff)) {
+                bg[leftIdx] = true;
+                queue[tail++] = leftIdx;
+            }
+            int rightIdx = y * w + (w - 1);
+            if (!bg[rightIdx] && isNearWhitePixel(rgb[rightIdx], lumThreshold, maxChromaDiff)) {
+                bg[rightIdx] = true;
+                queue[tail++] = rightIdx;
+            }
+        }
+
+        while (head < tail) {
+            int idx = queue[head++];
+            int x = idx % w;
+            int y = idx / w;
+            if (x > 0) {
+                int n = idx - 1;
+                if (!bg[n] && isNearWhitePixel(rgb[n], lumThreshold, maxChromaDiff)) {
+                    bg[n] = true;
+                    queue[tail++] = n;
+                }
+            }
+            if (x + 1 < w) {
+                int n = idx + 1;
+                if (!bg[n] && isNearWhitePixel(rgb[n], lumThreshold, maxChromaDiff)) {
+                    bg[n] = true;
+                    queue[tail++] = n;
+                }
+            }
+            if (y > 0) {
+                int n = idx - w;
+                if (!bg[n] && isNearWhitePixel(rgb[n], lumThreshold, maxChromaDiff)) {
+                    bg[n] = true;
+                    queue[tail++] = n;
+                }
+            }
+            if (y + 1 < h) {
+                int n = idx + w;
+                if (!bg[n] && isNearWhitePixel(rgb[n], lumThreshold, maxChromaDiff)) {
+                    bg[n] = true;
+                    queue[tail++] = n;
+                }
+            }
+        }
+        return bg;
+    }
+
+    private boolean isNearWhitePixel(int px, int lumThreshold, int maxChromaDiff) {
+        int r = (px >> 16) & 0xFF;
+        int g = (px >> 8) & 0xFF;
+        int b = px & 0xFF;
+        int minC = Math.min(r, Math.min(g, b));
+        int maxC = Math.max(r, Math.max(g, b));
+        return minC >= lumThreshold && (maxC - minC) <= maxChromaDiff;
+    }
+
+    private double computeForegroundRatio(boolean[] bgMask, int total) {
+        int bgCount = 0;
+        for (boolean b : bgMask) {
+            if (b) bgCount++;
+        }
+        return (double) (total - bgCount) / Math.max(1, total);
+    }
+
+    private boolean isAdjacentToBackground(boolean[] bgMask, int w, int h, int x, int y) {
+        for (int dy = -1; dy <= 1; dy++) {
+            int ny = y + dy;
+            if (ny < 0 || ny >= h) continue;
+            int nRow = ny * w;
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = x + dx;
+                if (nx < 0 || nx >= w) continue;
+                if (bgMask[nRow + nx]) return true;
+            }
+        }
+        return false;
     }
 
     private byte[] toWhiteBackdropJpegBytes(byte[] rawBytes, int minDim, int maxDimLimit, float quality, String label) {
