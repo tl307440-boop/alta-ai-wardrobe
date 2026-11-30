@@ -559,10 +559,12 @@ export const useLookbookStore = defineStore('lookbook', () => {
     return job;
   }
 
-  async function applyTryOnJobAsCover(jobId: number) {
-    if (!currentPlan.value) return null;
-    const updated = await outfitApi.applyTryOnJobCover(jobId, currentPlan.value.id);
+  async function applyTryOnJobAsCover(jobId: number, targetPlanId?: number) {
+    const planId = targetPlanId ?? currentPlan.value?.id;
+    if (!planId) return null;
+    const updated = await outfitApi.applyTryOnJobCover(jobId, planId);
     rememberPlan(updated);
+    candidateQueue.value = candidateQueue.value.map((p) => (p.id === updated.id ? updated : p));
     favorites.value = favorites.value.map((f) => (f.id === updated.id ? updated : f));
     return updated;
   }
