@@ -1,15 +1,42 @@
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import { outfitApi } from '@/api/modules';
-import type { CollageNode, HistoryRecord, OutfitPlanVo, TryOnJob, TryOnResult } from '@/types';
+import type { CollageNode, HistoryRecord, OutfitCritiqueResult, OutfitPlanVo, TryOnJob, TryOnResult } from '@/types';
+import { useSimulatedProgress } from '@/composables/useSimulatedProgress';
 import { useWardrobeStore } from './wardrobe';
 import { useToastStore } from './toast';
 
 const LAST_PLAN_ID_KEY = 'alta_last_lookbook_plan_id';
 const ACTIVE_TRYON_JOB_KEY = 'alta_active_tryon_job_id';
+const OOTD_DRAFT_KEY = 'alta_ootd_checkin_draft_v1';
+
+const RECOMMEND_STAGES = [
+  { at: 0, label: '正在综合实时天气、温差与个人风格权重…' },
+  { at: 32, label: '正在浏览衣橱版型、材质与色彩层次…' },
+  { at: 68, label: '正在构建 3 套不撞衫候选搭配池…' },
+  { at: 88, label: '正在匹配缺品导购与自动排版…' },
+];
+
+const REFINE_STAGES = [
+  { at: 0, label: '正在理解当前一句话微调意图…' },
+  { at: 40, label: '正在筛选替代单品并锁留核心锚点…' },
+  { at: 78, label: '正在重算整套配色协调度…' },
+];
+
+const CRITIQUE_STAGES = [
+  { at: 0, label: '正在分析画面色彩明暗与版型比例…' },
+  { at: 45, label: '正在进行色彩 / 比例 / 场景三维评估…' },
+  { at: 80, label: '正在匹配衣橱可一键替换的升级单品…' },
+];
 
 export const useLookbookStore = defineStore('lookbook', () => {
   const currentPlan = ref<OutfitPlanVo | null>(null);
+  const candidateQueue = ref<OutfitPlanVo[]>([]);
+  const candidatePoolMeta = ref<{ total: number; index: number; contextKey: string }>({
+    total: 0,
+    index: 0,
+    contextKey: '',
+  });
   const favorites = ref<OutfitPlanVo[]>([]);
   const history = ref<HistoryRecord[]>([]);
   const tryOnJobs = ref<TryOnJob[]>([]);
@@ -22,6 +49,96 @@ export const useLookbookStore = defineStore('lookbook', () => {
   const nlQuery = ref<string>('');
   const anchorItemId = ref<number | null>(null);
   const selectedCalendarDate = ref<string>('');
+  const refineInput = ref<string>('');
+
+  const generatingStage = useSimulatedProgress(RECOMMEND_STAGES, 10000);
+  const critiqueProgress = useSimulatedProgress(CRITIQUE_STAGES, 12000);
+
+  const critiqueByPlanId = ref<Record<number, OutfitCritiqueResult>>({});
+  const critiqueByHistoryId = ref<Record<number, OutfitCritiqueResult>>({});
+  const critiquingPlanId = ref<number | null>(null);
+  const critiquingHistoryId = ref<number | null>(null);
+
+  const ootdCheckinDraft = reactive({
+    file: null as File | null,
+    previewUrl: '',
+    themeTitle: '',
+    sceneTag: '日常实拍',
+    notes: '',
+    feedbackScore: 5,
+    selectedItemIds: [] as number[],
+    detecting: false,
+    submitting: false,
+  });
+
+  function restoreOotdDraftText() {
+    try {
+      const raw = sessionStorage.getItem(OOTD_DRAFT_KEY);
+      if (!raw) return;
+      const d = JSON.parse(raw);
+      if (d && typeof d === 'object') {
+        if (typeof d.themeTitle === 'string') ootdCheckinDraft.themeTitle = d.themeTitle;
+        if (typeof d.sceneTag === 'string' && d.sceneTag) ootdCheckinDraft.sceneTag = d.sceneTag;
+        if (typeof d.notes === 'string') ootdCheckinDraft.notes = d.notes;
+        if (typeof d.feedbackScore === 'number') ootdCheckinDraft.feedbackScore = d.feedbackScore;
+        if (Array.isArray(d.selectedItemIds)) ootdCheckinDraft.selectedItemIds = d.selectedItemIds;
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  function resetOotdCheckinDraft() {
+    if (ootdCheckinDraft.previewUrl) {
+      try {
+        URL.revokeObjectURL(ootdCheckinDraft.previewUrl);
+      } catch {
+        // Ignore
+      }
+    }
+    ootdCheckinDraft.file = null;
+    ootdCheckinDraft.previewUrl = '';
+    ootdCheckinDraft.themeTitle = '';
+    ootdCheckinDraft.sceneTag = '日常实拍';
+    ootdCheckinDraft.notes = '';
+    ootdCheckinDraft.feedbackScore = 5;
+    ootdCheckinDraft.selectedItemIds = [];
+    ootdCheckinDraft.detecting = false;
+    ootdCheckinDraft.submitting = false;
+    try {
+      sessionStorage.removeItem(OOTD_DRAFT_KEY);
+    } catch {
+      // Ignore
+    }
+  }
+
+  restoreOotdDraftText();
+  watch(
+    () => [
+      ootdCheckinDraft.themeTitle,
+      ootdCheckinDraft.sceneTag,
+      ootdCheckinDraft.notes,
+      ootdCheckinDraft.feedbackScore,
+      ootdCheckinDraft.selectedItemIds,
+    ],
+    () => {
+      try {
+        sessionStorage.setItem(
+          OOTD_DRAFT_KEY,
+          JSON.stringify({
+            themeTitle: ootdCheckinDraft.themeTitle,
+            sceneTag: ootdCheckinDraft.sceneTag,
+            notes: ootdCheckinDraft.notes,
+            feedbackScore: ootdCheckinDraft.feedbackScore,
+            selectedItemIds: ootdCheckinDraft.selectedItemIds,
+          })
+        );
+      } catch {
+        // Ignore
+      }
+    },
+    { deep: true }
+  );
 
   let pollTimer: number | null = null;
   let pollAttempt = 0;
@@ -258,7 +375,9 @@ export const useLookbookStore = defineStore('lookbook', () => {
     excludeItemIds?: number[];
   }) {
     const wardrobeStore = useWardrobeStore();
+    const isRefine = Boolean(overrides?.refineInstruction);
     loading.value = true;
+    generatingStage.start(isRefine ? REFINE_STAGES : RECOMMEND_STAGES, isRefine ? 9000 : 10000);
     try {
       const w = wardrobeStore.activeWeather;
       const effectiveTriggerType =
@@ -270,14 +389,14 @@ export const useLookbookStore = defineStore('lookbook', () => {
         resolvedAnchorId = overrides.anchorItemId ?? undefined;
       } else if (effectiveTriggerType === 'anchor_item') {
         resolvedAnchorId = anchorItemId.value ?? undefined;
-      } else if (overrides?.refineInstruction) {
+      } else if (isRefine) {
         const currentLocked = currentPlan.value?.slots.find((s) => !s.missing && s.anchor)?.item?.id;
         resolvedAnchorId = currentLocked && currentLocked > 0 ? currentLocked : undefined;
       } else {
         resolvedAnchorId = undefined;
       }
 
-      const plan = await outfitApi.recommend({
+      const payload = {
         triggerType: effectiveTriggerType,
         sceneTag: overrides?.sceneTag,
         userQuery: overrides?.userQuery ?? nlQuery.value,
@@ -291,20 +410,64 @@ export const useLookbookStore = defineStore('lookbook', () => {
         weatherCity: w.city,
         reviveIdle: overrides?.reviveIdle ?? reviveIdle.value,
         excludeItemIds: overrides?.excludeItemIds,
-      });
-      rememberPlan(plan);
+      };
+
+      if (isRefine) {
+        const plan = await outfitApi.recommend(payload);
+        candidateQueue.value = [];
+        candidatePoolMeta.value = { total: 1, index: 1, contextKey: '' };
+        rememberPlan(plan);
+        selectedTryOnJobId.value = null;
+        await generatingStage.finish();
+        return plan;
+      }
+
+      const contextKey = [
+        effectiveTriggerType,
+        overrides?.sceneTag || '',
+        overrides?.userQuery ?? nlQuery.value,
+        resolvedAnchorId || '',
+        w.temp,
+      ].join('|');
+
+      const batch = await outfitApi.recommendBatch({ ...payload, candidateCount: 3 });
+      const firstPlan = batch[0] || (await outfitApi.recommend(payload));
+      candidateQueue.value = batch.slice(1);
+      candidatePoolMeta.value = { total: batch.length || 1, index: 1, contextKey };
+      rememberPlan(firstPlan);
       selectedTryOnJobId.value = null;
-      return plan;
+      await generatingStage.finish();
+      return firstPlan;
+    } catch (e) {
+      generatingStage.fail();
+      throw e;
     } finally {
       loading.value = false;
     }
   }
 
   /**
-   * Non-penalizing "换一换": generates a fresh weather-aware outfit avoiding current owned pieces
-   * without lowering the user's style preference weights.
+   * Non-penalizing "换一换": pops instantaneously from pre-fetched 3-plan candidate pool
+   * with a smooth 0.3s progress pulse, and fetches the next 3-plan batch only when exhausted.
    */
   async function shuffleOutfit() {
+    if (candidateQueue.value.length > 0) {
+      loading.value = true;
+      try {
+        await generatingStage.quickPulse('正在从候选池为你切换下一套不重样搭配…', 280);
+        const nextPlan = candidateQueue.value.shift()!;
+        candidateQueue.value = [...candidateQueue.value];
+        candidatePoolMeta.value = {
+          ...candidatePoolMeta.value,
+          index: Math.min(candidatePoolMeta.value.total, (candidatePoolMeta.value.index || 1) + 1),
+        };
+        rememberPlan(nextPlan);
+        selectedTryOnJobId.value = null;
+        return nextPlan;
+      } finally {
+        loading.value = false;
+      }
+    }
     const excludeIds = (currentPlan.value?.slots || [])
       .filter((s) => !s.missing && s.item?.id > 0)
       .map((s) => s.item.id);
@@ -443,16 +606,77 @@ export const useLookbookStore = defineStore('lookbook', () => {
   async function dislikePlan(planId?: number) {
     const targetId = planId ?? currentPlan.value?.id;
     if (!targetId) return null;
-    loading.value = true;
+    if (candidateQueue.value.length > 0) {
+      loading.value = true;
+      try {
+        void outfitApi.dislikeFeedback(targetId).catch(() => {});
+        await generatingStage.quickPulse('已记录偏好并为你瞬切备选搭配…', 300);
+        const nextPlan = candidateQueue.value.shift()!;
+        candidateQueue.value = [...candidateQueue.value];
+        candidatePoolMeta.value = {
+          ...candidatePoolMeta.value,
+          index: Math.min(candidatePoolMeta.value.total, (candidatePoolMeta.value.index || 1) + 1),
+        };
+        rememberPlan(nextPlan);
+        selectedTryOnJobId.value = null;
+        return nextPlan;
+      } finally {
+        loading.value = false;
+      }
+    }
+
+    const wardrobeStore = useWardrobeStore();
+    const rejectedIds = (currentPlan.value?.slots || [])
+      .filter((s) => !s.missing && s.item?.id > 0)
+      .map((s) => s.item.id);
+    void outfitApi.dislikeFeedback(targetId).catch(() => {});
+    const trigger =
+      currentPlan.value?.triggerType === 'nl_query' || currentPlan.value?.triggerType === 'anchor_item'
+        ? currentPlan.value.triggerType
+        : 'daily_weather';
+    const replacement = await generateRecommendation({
+      triggerType: trigger,
+      sceneTag: currentPlan.value?.sceneTag,
+      userQuery: currentPlan.value?.userQuery || undefined,
+      excludeItemIds: rejectedIds.length > 0 ? rejectedIds : undefined,
+    });
+    await wardrobeStore.refreshItems();
+    return replacement;
+  }
+
+  async function runPlanCritique(planId: number, formData: FormData) {
+    critiquingPlanId.value = planId;
+    critiqueProgress.start(CRITIQUE_STAGES, 12000);
     try {
-      const replacement = await outfitApi.dislikePlan(targetId);
-      rememberPlan(replacement);
-      selectedTryOnJobId.value = null;
-      const wardrobeStore = useWardrobeStore();
-      await wardrobeStore.refreshItems();
-      return replacement;
+      const res = await outfitApi.critique(formData);
+      critiqueByPlanId.value = { ...critiqueByPlanId.value, [planId]: res };
+      await critiqueProgress.finish();
+      return res;
+    } catch (e) {
+      critiqueProgress.fail();
+      throw e;
     } finally {
-      loading.value = false;
+      if (critiquingPlanId.value === planId) {
+        critiquingPlanId.value = null;
+      }
+    }
+  }
+
+  async function runOotdCritique(historyId: number, formData: FormData) {
+    critiquingHistoryId.value = historyId;
+    critiqueProgress.start(CRITIQUE_STAGES, 12000);
+    try {
+      const res = await outfitApi.critique(formData);
+      critiqueByHistoryId.value = { ...critiqueByHistoryId.value, [historyId]: res };
+      await critiqueProgress.finish();
+      return res;
+    } catch (e) {
+      critiqueProgress.fail();
+      throw e;
+    } finally {
+      if (critiquingHistoryId.value === historyId) {
+        critiquingHistoryId.value = null;
+      }
     }
   }
 
@@ -525,12 +749,22 @@ export const useLookbookStore = defineStore('lookbook', () => {
 
   function reset() {
     clearPollTimer();
+    generatingStage.fail();
+    critiqueProgress.fail();
     currentPlan.value = null;
+    candidateQueue.value = [];
+    candidatePoolMeta.value = { total: 0, index: 0, contextKey: '' };
     favorites.value = [];
     history.value = [];
     tryOnJobs.value = [];
     selectedTryOnJobId.value = null;
     selectedCalendarDate.value = '';
+    refineInput.value = '';
+    critiqueByPlanId.value = {};
+    critiqueByHistoryId.value = {};
+    critiquingPlanId.value = null;
+    critiquingHistoryId.value = null;
+    resetOotdCheckinDraft();
     try {
       localStorage.removeItem(LAST_PLAN_ID_KEY);
       localStorage.removeItem(ACTIVE_TRYON_JOB_KEY);
@@ -541,18 +775,28 @@ export const useLookbookStore = defineStore('lookbook', () => {
 
   return {
     currentPlan,
+    candidateQueue,
+    candidatePoolMeta,
     favorites,
     history,
     tryOnJobs,
     activeTryOnJobs,
     selectedTryOnJobId,
     loading,
+    generatingStage,
+    critiqueProgress,
     triggerMode,
     reviveIdle,
     budget,
     nlQuery,
     anchorItemId,
     selectedCalendarDate,
+    refineInput,
+    critiqueByPlanId,
+    critiqueByHistoryId,
+    critiquingPlanId,
+    critiquingHistoryId,
+    ootdCheckinDraft,
     isPlanGenerating,
     bootstrap,
     restorePlanById,
@@ -570,6 +814,9 @@ export const useLookbookStore = defineStore('lookbook', () => {
     generateTryOn,
     toggleFavorite,
     dislikePlan,
+    runPlanCritique,
+    runOotdCritique,
+    resetOotdCheckinDraft,
     recordToday,
     updateHistoryRecord,
     uploadHistoryPhoto,

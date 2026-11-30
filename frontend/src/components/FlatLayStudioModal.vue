@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import type { CollageNode, OutfitCritiqueResult, OutfitPlanVo, PlanSlot, WardrobeItem } from '@/types';
-import { outfitApi } from '@/api/modules';
+import type { CollageNode, OutfitPlanVo, PlanSlot, WardrobeItem } from '@/types';
 import { useWardrobeStore } from '@/stores/wardrobe';
+import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
 import { categoryLabel } from '@/utils/constants';
 import AppIcon from './AppIcon.vue';
+import AltaProgressBar from './AltaProgressBar.vue';
 import GarmentVisual from './GarmentVisual.vue';
 
 const props = defineProps<{
@@ -18,11 +19,12 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'update-nodes', nodes: CollageNode[]): void;
-  (e: 'save-layout', nodes: CollageNode[]): void;
+  (e: 'save-layout', nodes: CollageNode[], silent?: boolean): void;
   (e: 'swap-slot', slotKey: string, currentItemId: number): void;
 }>();
 
 const wardrobeStore = useWardrobeStore();
+const lookbookStore = useLookbookStore();
 const toast = useToastStore();
 
 /**
@@ -60,10 +62,12 @@ const backdropId = ref<'dot' | 'white' | 'oat' | 'stone' | 'noir'>('dot');
 const transparentExport = ref(false);
 const customStampInput = ref('');
 const exporting = ref(false);
-const critiquing = ref(false);
 const critiqueOpen = ref(false);
-const critiqueResult = ref<OutfitCritiqueResult | null>(null);
+const critiquing = computed(() => lookbookStore.critiquingPlanId === props.plan.id);
+const critiqueResult = computed(() => lookbookStore.critiqueByPlanId[props.plan.id] || null);
 const hasUnsavedChanges = ref(false);
+const autoSaveState = ref<'idle' | 'pending' | 'saved'>('idle');
+let studioAutoSaveTimer: number | null = null;
 const spacePressed = ref(false);
 
 // Infinite Canvas Camera: ScreenPos = ViewportCenter + pan + WorldPos * zoom
@@ -138,6 +142,26 @@ function cloneNodes(list: CollageNode[]): CollageNode[] {
   return list.map((n) => ({ ...n }));
 }
 
+function clearStudioAutoSaveTimer() {
+  if (studioAutoSaveTimer !== null) {
+    window.clearTimeout(studioAutoSaveTimer);
+    studioAutoSaveTimer = null;
+  }
+}
+
+function scheduleStudioAutoSave() {
+  clearStudioAutoSaveTimer();
+  if (!props.open) return;
+  autoSaveState.value = 'pending';
+  studioAutoSaveTimer = window.setTimeout(() => {
+    if (props.open && hasUnsavedChanges.value) {
+      emit('save-layout', cloneNodes(nodes.value), true);
+      hasUnsavedChanges.value = false;
+      autoSaveState.value = 'saved';
+    }
+  }, 1200);
+}
+
 function pushHistory(snapshot: CollageNode[], markUnsaved = true) {
   const trimmed = historyStack.value.slice(0, historyIndex.value + 1);
   trimmed.push(cloneNodes(snapshot));
@@ -147,6 +171,7 @@ function pushHistory(snapshot: CollageNode[], markUnsaved = true) {
   if (markUnsaved) {
     hasUnsavedChanges.value = true;
     emit('update-nodes', cloneNodes(nodes.value));
+    scheduleStudioAutoSave();
   }
 }
 
@@ -159,6 +184,7 @@ function undo() {
   nodes.value = cloneNodes(historyStack.value[historyIndex.value]);
   hasUnsavedChanges.value = true;
   emit('update-nodes', cloneNodes(nodes.value));
+  scheduleStudioAutoSave();
 }
 
 function redo() {
@@ -167,6 +193,7 @@ function redo() {
   nodes.value = cloneNodes(historyStack.value[historyIndex.value]);
   hasUnsavedChanges.value = true;
   emit('update-nodes', cloneNodes(nodes.value));
+  scheduleStudioAutoSave();
 }
 
 /**
@@ -255,6 +282,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  clearStudioAutoSaveTimer();
   document.body.style.overflow = '';
   window.removeEventListener('keydown', onKeyDown);
   window.removeEventListener('keyup', onKeyUp);
@@ -777,9 +805,18 @@ async function applyLayoutPreset(preset: 'editorial' | 'wide' | 'scattered') {
   fitAllToViewport();
 }
 
-function handleSave() {
-  emit('save-layout', cloneNodes(nodes.value));
+function handleSave(silent = false) {
+  clearStudioAutoSaveTimer();
+  emit('save-layout', cloneNodes(nodes.value), silent);
   hasUnsavedChanges.value = false;
+  autoSaveState.value = 'saved';
+}
+
+function handleClose() {
+  if (hasUnsavedChanges.value) {
+    handleSave(true);
+  }
+  emit('close');
 }
 
 function onKeyDown(e: KeyboardEvent) {
@@ -794,7 +831,7 @@ function onKeyDown(e: KeyboardEvent) {
     if (selectedKey.value) {
       selectedKey.value = null;
     } else {
-      emit('close');
+      handleClose();
     }
     return;
   }
@@ -1012,7 +1049,6 @@ async function exportStudioPng() {
 
 async function runOutfitCritique() {
   if (!viewportRef.value || critiquing.value) return;
-  critiquing.value = true;
   layersOpen.value = false;
   critiqueOpen.value = true;
   try {
@@ -1037,12 +1073,10 @@ async function runOutfitCritique() {
     if (ids.length) fd.append('itemIds', JSON.stringify(ids));
     fd.append('source', 'studio_canvas');
 
-    critiqueResult.value = await outfitApi.critique(fd);
+    await lookbookStore.runPlanCritique(props.plan.id, fd);
   } catch (e: any) {
     toast.show(e.message || 'AI 搭配体检失败');
     if (!critiqueResult.value) critiqueOpen.value = false;
-  } finally {
-    critiquing.value = false;
   }
 }
 
@@ -1237,7 +1271,7 @@ const infiniteGridStyle = computed(() => {
         <div class="pointer-events-auto inline-flex items-center gap-2 px-2 py-1.5 rounded-full bg-white/92 backdrop-blur-xl border border-black/[0.08] shadow-[0_8px_28px_rgba(0,0,0,0.08)]">
           <button
             type="button"
-            @click="emit('close')"
+            @click="handleClose"
             class="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-black text-white hover:bg-[#262626] text-[12px] font-medium transition"
           >
             <AppIcon name="chevron-left" :size="14" />
@@ -1374,7 +1408,7 @@ const infiniteGridStyle = computed(() => {
 
           <button
             type="button"
-            @click="handleSave"
+            @click="handleSave()"
             :disabled="saving"
             class="px-3 py-1 rounded-full text-[12px] font-medium transition flex items-center gap-1"
             :class="
@@ -1384,7 +1418,7 @@ const infiniteGridStyle = computed(() => {
             "
           >
             <AppIcon name="check" :size="13" />
-            {{ saving ? '保存中...' : hasUnsavedChanges ? '保存排版' : '已保存' }}
+            {{ saving ? '保存中...' : hasUnsavedChanges ? '保存排版' : autoSaveState === 'saved' ? '已自动保存' : '已保存' }}
           </button>
 
           <button
@@ -1655,10 +1689,14 @@ const infiniteGridStyle = computed(() => {
         </div>
 
         <div class="flex-1 overflow-y-auto p-4 space-y-4">
-          <div v-if="critiquing" class="py-12 text-center space-y-3">
-            <div class="w-9 h-9 mx-auto rounded-full border-2 border-black border-t-transparent animate-spin" />
-            <p class="text-[12.5px] font-medium text-black">正在审视当前画布色彩、比例与层次…</p>
-            <p class="text-[11px] text-[#666666]">同步结合你的身形、季型与衣橱余量给出建议</p>
+          <div v-if="critiquing" class="py-6">
+            <AltaProgressBar
+              :progress="lookbookStore.critiqueProgress.progress"
+              :label="lookbookStore.critiqueProgress.label"
+              :elapsed-sec="lookbookStore.critiqueProgress.elapsedSec"
+              sublabel="同步结合你的身形、季型与衣橱余量进行视觉审图与打分。"
+              variant="compact"
+            />
           </div>
 
           <template v-else-if="critiqueResult">

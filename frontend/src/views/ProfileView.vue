@@ -4,6 +4,8 @@ import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '@/stores/auth';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
+import { useAiJobsStore } from '@/stores/aiJobs';
+import { useVisionStore } from '@/stores/vision';
 import { useToastStore } from '@/stores/toast';
 import {
   ALL_STYLE_OPTIONS,
@@ -230,6 +232,8 @@ function handleLogout() {
   authStore.logout();
   wardrobeStore.reset();
   lookbookStore.reset();
+  useAiJobsStore().reset();
+  useVisionStore().resetAll();
   toast.show('已安全退出登录，可切换其他账号体验多用户隔离');
   router.replace('/login');
 }

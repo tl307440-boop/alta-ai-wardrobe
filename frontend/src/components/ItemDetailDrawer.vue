@@ -35,6 +35,49 @@ const styling = ref(false);
 const relatedHistory = ref<HistoryRecord[]>([]);
 const maskEditorOpen = ref(false);
 const savingCutout = ref(false);
+const hasRestoredDraft = ref(false);
+
+const ITEM_DRAFT_PREFIX = 'alta_item_draft_v1_';
+let hydrating = false;
+let draftTimer: number | null = null;
+
+function draftKey(id: number) {
+  return `${ITEM_DRAFT_PREFIX}${id}`;
+}
+
+function clearItemDraft(id?: number) {
+  hasRestoredDraft.value = false;
+  if (!id) return;
+  try {
+    sessionStorage.removeItem(draftKey(id));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function hydrateFromItem(item: NonNullable<typeof wardrobeStore.drawerItem>) {
+  hydrating = true;
+  form.name = item.name;
+  form.category = item.category || 'top';
+  form.subCategory = item.subCategory || '';
+  form.color = item.color;
+  form.colorHex = item.colorHex;
+  form.svgType = item.svgType || 'tshirt';
+  form.processedImageUrl = item.processedImageUrl || '';
+  form.price = item.price != null ? Number(item.price) : '';
+  form.styleTags = [...(item.styleTags || [])];
+  hasRestoredDraft.value = false;
+  window.setTimeout(() => {
+    hydrating = false;
+  }, 0);
+}
+
+function discardItemDraft() {
+  const item = wardrobeStore.drawerItem;
+  if (!item) return;
+  clearItemDraft(item.id);
+  hydrateFromItem(item);
+}
 
 const canEditMask = computed(() => {
   const url = form.processedImageUrl || '';
@@ -70,17 +113,32 @@ watch(
     newTag.value = '';
     if (!item) {
       relatedHistory.value = [];
+      hasRestoredDraft.value = false;
       return;
     }
-    form.name = item.name;
-    form.category = item.category || 'top';
-    form.subCategory = item.subCategory || '';
-    form.color = item.color;
-    form.colorHex = item.colorHex;
-    form.svgType = item.svgType || 'tshirt';
-    form.processedImageUrl = item.processedImageUrl || '';
-    form.price = item.price != null ? Number(item.price) : '';
-    form.styleTags = [...(item.styleTags || [])];
+    hydrateFromItem(item);
+    try {
+      const raw = sessionStorage.getItem(draftKey(item.id));
+      if (raw) {
+        const draft = JSON.parse(raw);
+        if (draft && typeof draft === 'object') {
+          hydrating = true;
+          if (typeof draft.name === 'string') form.name = draft.name;
+          if (typeof draft.category === 'string') form.category = draft.category;
+          if (typeof draft.subCategory === 'string') form.subCategory = draft.subCategory;
+          if (typeof draft.color === 'string') form.color = draft.color;
+          if (typeof draft.colorHex === 'string') form.colorHex = draft.colorHex;
+          if (draft.price !== undefined) form.price = draft.price;
+          if (Array.isArray(draft.styleTags)) form.styleTags = [...draft.styleTags];
+          hasRestoredDraft.value = true;
+          window.setTimeout(() => {
+            hydrating = false;
+          }, 0);
+        }
+      }
+    } catch {
+      // Ignore invalid draft
+    }
     try {
       const detail = await wardrobeApi.detail(item.id);
       relatedHistory.value = detail.relatedHistory || [];
@@ -89,6 +147,34 @@ watch(
     }
   },
   { immediate: true }
+);
+
+watch(
+  form,
+  () => {
+    const item = wardrobeStore.drawerItem;
+    if (!item || hydrating) return;
+    if (draftTimer !== null) window.clearTimeout(draftTimer);
+    draftTimer = window.setTimeout(() => {
+      try {
+        sessionStorage.setItem(
+          draftKey(item.id),
+          JSON.stringify({
+            name: form.name,
+            category: form.category,
+            subCategory: form.subCategory,
+            color: form.color,
+            colorHex: form.colorHex,
+            price: form.price,
+            styleTags: [...form.styleTags],
+          })
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, 300);
+  },
+  { deep: true }
 );
 
 const liveCpw = computed(() => {
@@ -135,6 +221,7 @@ async function saveChanges() {
       price: parsedPrice,
       styleTags: [...form.styleTags],
     });
+    clearItemDraft(item.id);
     toast.show('单品属性与 CPW 价格已保存更新');
   } catch (e: any) {
     toast.show(e.message || '保存失败');
@@ -150,6 +237,7 @@ async function confirmDelete() {
   deleting.value = true;
   try {
     await wardrobeStore.deleteItem(item.id);
+    clearItemDraft(item.id);
     toast.show(`已删除「${name}」`);
   } catch (e: any) {
     toast.show(e.message || '删除失败');
@@ -203,6 +291,19 @@ function jumpToCalendar(date: string) {
         </div>
 
         <div class="flex-1 overflow-y-auto p-6 space-y-5">
+          <div
+            v-if="hasRestoredDraft"
+            class="px-3 py-2 rounded-xl bg-[#FAFAFA] border border-black/[0.08] flex items-center justify-between gap-2 text-[11.5px]"
+          >
+            <span class="text-black">已恢复上次未保存的属性草稿</span>
+            <button
+              type="button"
+              @click="discardItemDraft"
+              class="px-2 py-0.5 rounded-full bg-white border border-black/15 hover:border-black text-[11px] font-medium text-black transition"
+            >
+              放弃草稿
+            </button>
+          </div>
           <!-- Garment Preview Well -->
           <div class="aspect-[4/3] rounded-2xl bg-[#F5F5F5] p-6 flex items-center justify-center relative">
             <GarmentVisual

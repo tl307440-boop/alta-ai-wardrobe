@@ -56,7 +56,7 @@ public class OutfitContactSheetService {
         int n = tiles.size();
         int cols = n <= 4 ? 2 : 3;
         int rows = (int) Math.ceil((double) n / cols);
-        int tileW = cols == 2 ? 480 : 340;
+        int tileW = cols == 2 ? 360 : 240;
         int tileH = tileW;
         int canvasW = tileW * cols;
         int canvasH = tileH * rows;

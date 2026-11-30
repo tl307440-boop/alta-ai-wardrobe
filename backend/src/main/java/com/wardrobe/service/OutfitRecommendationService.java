@@ -216,6 +216,176 @@ public class OutfitRecommendationService {
     private String configuredPublicBaseUrl;
 
     public OutfitDto.PlanVo recommend(Long userId, OutfitDto.RecommendRequest req) {
+        RecommendationContext ctx = prepareRecommendationContext(userId, req);
+
+        StylistOutput output = null;
+        boolean usedRealLlm = false;
+        if ((ctx.creds.active() || ctx.creds.visionActive()) && !ctx.wardrobe.isEmpty()) {
+            try {
+                output = callLlmStylist(userId, ctx.creds, ctx.scored, ctx.weather, ctx.scene,
+                        req, ctx.anchor, ctx.basePlan, ctx.pref, ctx.budget);
+                usedRealLlm = (output != null);
+            } catch (Exception e) {
+                log.warn("LLM stylist failed, degrading gracefully to weighted deterministic engine: {}", e.getMessage());
+            }
+        }
+        if (output == null) {
+            output = deterministicStylist(ctx.wardrobe, ctx.scored, ctx.weather, ctx.triggerType,
+                    ctx.scene, req, ctx.anchor, ctx.basePlan, ctx.budget);
+        }
+        return persistStylistPlan(userId, req, ctx, output, usedRealLlm);
+    }
+
+    /**
+     * Generates up to 3 distinct outfit candidates in a single batch call so frontend "换一换 / 换一套"
+     * can switch instantaneously without waiting on upstream LLMs or hitting client timeouts.
+     */
+    public List<OutfitDto.PlanVo> recommendBatch(Long userId, OutfitDto.RecommendRequest req) {
+        OutfitDto.RecommendRequest safeReq = req != null ? req : new OutfitDto.RecommendRequest();
+        int targetCount = Math.max(1, Math.min(3,
+                safeReq.getCandidateCount() != null ? safeReq.getCandidateCount() : 3));
+
+        RecommendationContext ctx = prepareRecommendationContext(userId, safeReq);
+        List<StylistOutput> outputs = new ArrayList<>();
+        boolean usedRealLlm = false;
+
+        if ((ctx.creds.active() || ctx.creds.visionActive()) && !ctx.wardrobe.isEmpty()
+                && (safeReq.getRefineInstruction() == null || safeReq.getRefineInstruction().isBlank())) {
+            try {
+                outputs.addAll(callLlmStylistBatch(userId, ctx.creds, ctx.scored, ctx.weather, ctx.scene,
+                        safeReq, ctx.anchor, ctx.basePlan, ctx.pref, ctx.budget, targetCount));
+                usedRealLlm = !outputs.isEmpty();
+            } catch (Exception e) {
+                log.warn("LLM batch stylist failed, falling back to deterministic multi-plan fill: {}", e.getMessage());
+            }
+        }
+
+        List<OutfitDto.PlanVo> plans = new ArrayList<>();
+        Set<String> seenSignatures = new LinkedHashSet<>();
+        Set<Long> workingExclude = new LinkedHashSet<>(
+                safeReq.getExcludeItemIds() != null ? safeReq.getExcludeItemIds() : Collections.emptySet());
+        Long anchorId = ctx.anchor != null ? ctx.anchor.getId() : null;
+
+        for (StylistOutput out : outputs) {
+            if (plans.size() >= targetCount) break;
+            String sig = itemSignature(out.selectedItemIds);
+            if (sig.isEmpty() || !seenSignatures.add(sig)) continue;
+            plans.add(persistStylistPlan(userId, safeReq, ctx, out, usedRealLlm));
+            for (Long id : out.selectedItemIds) {
+                if (!Objects.equals(id, anchorId)) {
+                    workingExclude.add(id);
+                }
+            }
+        }
+
+        // Fill remaining candidate slots cleanly via fast deterministic scoring
+        int safety = 0;
+        while (plans.size() < targetCount && safety++ < targetCount + 2) {
+            List<ScoredItem> roundScored = scoreWardrobeItems(
+                    ctx.wardrobe, ctx.pref, ctx.weather.getTemp(), ctx.scene,
+                    safeReq.getUserQuery(), ctx.recentWearCounts, ctx.reviveIdle, workingExclude);
+            OutfitDto.RecommendRequest roundReq = copyRecommendRequestWithExcludes(safeReq, workingExclude);
+            StylistOutput det = deterministicStylist(
+                    ctx.wardrobe, roundScored, ctx.weather, ctx.triggerType,
+                    ctx.scene, roundReq, ctx.anchor, ctx.basePlan, ctx.budget);
+            String sig = itemSignature(det.selectedItemIds);
+
+            if ((sig.isEmpty() || seenSignatures.contains(sig)) && !plans.isEmpty()) {
+                Set<Long> altExclude = buildMixMatchExcludeSet(plans, safeReq.getExcludeItemIds(), anchorId);
+                List<ScoredItem> altScored = scoreWardrobeItems(
+                        ctx.wardrobe, ctx.pref, ctx.weather.getTemp(), ctx.scene,
+                        safeReq.getUserQuery(), ctx.recentWearCounts, ctx.reviveIdle, altExclude);
+                OutfitDto.RecommendRequest altReq = copyRecommendRequestWithExcludes(safeReq, altExclude);
+                StylistOutput altDet = deterministicStylist(
+                        ctx.wardrobe, altScored, ctx.weather, ctx.triggerType,
+                        ctx.scene, altReq, ctx.anchor, ctx.basePlan, ctx.budget);
+                String altSig = itemSignature(altDet.selectedItemIds);
+                if (!altSig.isEmpty() && !seenSignatures.contains(altSig)) {
+                    det = altDet;
+                    sig = altSig;
+                }
+            }
+
+            if (!sig.isEmpty() && seenSignatures.add(sig)) {
+                plans.add(persistStylistPlan(userId, safeReq, ctx, det, false));
+                for (Long id : det.selectedItemIds) {
+                    if (!Objects.equals(id, anchorId)) {
+                        workingExclude.add(id);
+                    }
+                }
+            } else if (!plans.isEmpty()) {
+                // Wardrobe exhausted distinct combinations; avoid creating duplicate DB rows
+                break;
+            } else {
+                plans.add(persistStylistPlan(userId, safeReq, ctx, det, false));
+                break;
+            }
+        }
+        return plans;
+    }
+
+    private OutfitDto.RecommendRequest copyRecommendRequestWithExcludes(
+            OutfitDto.RecommendRequest src, Set<Long> excludes) {
+        OutfitDto.RecommendRequest copy = new OutfitDto.RecommendRequest();
+        copy.setTriggerType(src.getTriggerType());
+        copy.setSceneTag(src.getSceneTag());
+        copy.setUserQuery(src.getUserQuery());
+        copy.setAnchorItemId(src.getAnchorItemId());
+        copy.setBudgetLimit(src.getBudgetLimit());
+        copy.setRefineInstruction(src.getRefineInstruction());
+        copy.setBasePlanId(src.getBasePlanId());
+        copy.setWeatherTemp(src.getWeatherTemp());
+        copy.setWeatherCondition(src.getWeatherCondition());
+        copy.setWeatherIcon(src.getWeatherIcon());
+        copy.setWeatherCity(src.getWeatherCity());
+        copy.setReviveIdle(src.getReviveIdle());
+        copy.setCandidateCount(src.getCandidateCount());
+        copy.setExcludeItemIds(new ArrayList<>(excludes));
+        return copy;
+    }
+
+    private Set<Long> buildMixMatchExcludeSet(
+            List<OutfitDto.PlanVo> plans, List<Long> baseExcludes, Long anchorId) {
+        Set<Long> altExclude = new LinkedHashSet<>(baseExcludes != null ? baseExcludes : Collections.emptyList());
+        OutfitDto.PlanVo first = plans.get(0);
+        if (first.getSlots() != null) {
+            for (OutfitDto.PlanSlotVo slot : first.getSlots()) {
+                if (slot.getItem() != null && slot.getItem().getId() != null
+                        && !Objects.equals(slot.getItem().getId(), anchorId)
+                        && ("top".equalsIgnoreCase(slot.getSlotKey()) || "outerwear".equalsIgnoreCase(slot.getSlotKey()))) {
+                    altExclude.add(slot.getItem().getId());
+                }
+            }
+        }
+        OutfitDto.PlanVo latest = plans.get(plans.size() - 1);
+        if (latest.getSlots() != null) {
+            for (OutfitDto.PlanSlotVo slot : latest.getSlots()) {
+                if (slot.getItem() != null && slot.getItem().getId() != null
+                        && !Objects.equals(slot.getItem().getId(), anchorId)
+                        && ("bottom".equalsIgnoreCase(slot.getSlotKey()) || "shoes".equalsIgnoreCase(slot.getSlotKey()))) {
+                    altExclude.add(slot.getItem().getId());
+                }
+            }
+        }
+        return altExclude;
+    }
+
+    private record RecommendationContext(
+            UserPreference pref,
+            List<WardrobeItem> wardrobe,
+            BigDecimal budget,
+            WeatherVo weather,
+            String triggerType,
+            String scene,
+            Map<Long, Integer> recentWearCounts,
+            boolean reviveIdle,
+            List<ScoredItem> scored,
+            OutfitPlan basePlan,
+            WardrobeItem anchor,
+            AiConfigService.ResolvedAiCredentials creds
+    ) {}
+
+    private RecommendationContext prepareRecommendationContext(Long userId, OutfitDto.RecommendRequest req) {
         UserPreference pref = preferenceService.getOrCreateEntity(userId);
         List<WardrobeItem> wardrobe = wardrobeItemMapper.selectList(
                 new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
@@ -226,7 +396,6 @@ public class OutfitRecommendationService {
                 ? req.getTriggerType() : "daily_weather";
         String scene = resolveScene(triggerType, req, weather);
 
-        // Fetch recent 7-day history for diversity penalty (PRD §4.3)
         LocalDate sevenDaysAgo = LocalDate.now().minusDays(7);
         List<OutfitHistory> recentHistory = outfitHistoryMapper.selectList(
                 new LambdaQueryWrapper<OutfitHistory>()
@@ -239,14 +408,12 @@ public class OutfitRecommendationService {
             }
         }
 
-        // Stage 1 & 2: Hard constraint filtering + weighted personalized scoring formula S(i)
         boolean reviveIdle = Boolean.TRUE.equals(req.getReviveIdle());
         Set<Long> excludeSet = req.getExcludeItemIds() != null
                 ? new HashSet<>(req.getExcludeItemIds()) : Collections.emptySet();
         List<ScoredItem> scored = scoreWardrobeItems(
                 wardrobe, pref, weather.getTemp(), scene, req.getUserQuery(), recentWearCounts, reviveIdle, excludeSet);
 
-        // Handle multi-turn refinement on an existing plan
         OutfitPlan basePlan = null;
         if (req.getBasePlanId() != null) {
             OutfitPlan found = outfitPlanMapper.selectById(req.getBasePlanId());
@@ -262,30 +429,21 @@ public class OutfitRecommendationService {
                     .findFirst().orElse(null);
         }
 
-        // Stage 3: Real LLM stylist ranking if user has active API key, else deterministic stylist
         AiConfigService.ResolvedAiCredentials creds = aiConfigService.resolveForUser(userId);
-        StylistOutput output = null;
-        boolean usedRealLlm = false;
+        return new RecommendationContext(pref, wardrobe, budget, weather, triggerType, scene,
+                recentWearCounts, reviveIdle, scored, basePlan, anchor, creds);
+    }
 
-        if ((creds.active() || creds.visionActive()) && !wardrobe.isEmpty()) {
-            try {
-                output = callLlmStylist(userId, creds, scored, weather, scene, req, anchor, basePlan, pref, budget);
-                usedRealLlm = (output != null);
-            } catch (Exception e) {
-                log.warn("LLM stylist failed, degrading gracefully to weighted deterministic engine: {}", e.getMessage());
-            }
-        }
-
-        if (output == null) {
-            output = deterministicStylist(wardrobe, scored, weather, triggerType, scene, req, anchor, basePlan, budget);
-        }
-
-        // Stage 4: Budget-filtered commerce match for missing items
+    private OutfitDto.PlanVo persistStylistPlan(Long userId,
+                                                OutfitDto.RecommendRequest req,
+                                                RecommendationContext ctx,
+                                                StylistOutput output,
+                                                boolean usedRealLlm) {
         List<OutfitDto.ProductVo> recommendedProducts = new ArrayList<>();
         Set<Long> seenProductIds = new LinkedHashSet<>();
         for (OutfitDto.MissingSlotVo m : output.missingItems) {
             List<OutfitDto.ProductVo> found = commerceMatchService.matchProducts(
-                    m.getCategory(), m.getKeywords(), m.getColor(), budget, 3);
+                    m.getCategory(), m.getKeywords(), m.getColor(), ctx.budget, 3);
             for (OutfitDto.ProductVo p : found) {
                 if (seenProductIds.add(p.getId())) {
                     recommendedProducts.add(p);
@@ -293,16 +451,15 @@ public class OutfitRecommendationService {
             }
         }
         if (recommendedProducts.isEmpty()) {
-            recommendedProducts.addAll(commerceMatchService.matchProducts(null, scene, null, budget, 3));
+            recommendedProducts.addAll(commerceMatchService.matchProducts(null, ctx.scene, null, ctx.budget, 3));
         }
 
-        // Persist generated outfit plan
         OutfitPlan plan = new OutfitPlan();
         plan.setUserId(userId);
         plan.setThemeTitle(output.themeTitle);
-        plan.setTriggerType(triggerType);
-        plan.setSceneTag(scene);
-        plan.setWeatherSnapshot(jsonUtils.toJson(weather));
+        plan.setTriggerType(ctx.triggerType);
+        plan.setSceneTag(ctx.scene);
+        plan.setWeatherSnapshot(jsonUtils.toJson(ctx.weather));
         plan.setUserQuery(req.getRefineInstruction() != null && !req.getRefineInstruction().isBlank()
                 ? req.getRefineInstruction() : req.getUserQuery());
         plan.setItemIds(jsonUtils.toJson(output.selectedItemIds));
@@ -315,7 +472,13 @@ public class OutfitRecommendationService {
         plan.setCreatedAt(LocalDateTime.now());
         outfitPlanMapper.insert(plan);
 
-        return buildPlanVo(plan, wardrobe, anchor != null ? anchor.getId() : null, recommendedProducts, usedRealLlm, output.usedVisualReview);
+        return buildPlanVo(plan, ctx.wardrobe, ctx.anchor != null ? ctx.anchor.getId() : null,
+                recommendedProducts, usedRealLlm, output.usedVisualReview);
+    }
+
+    private String itemSignature(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) return "";
+        return ids.stream().filter(Objects::nonNull).sorted().map(String::valueOf).collect(Collectors.joining(","));
     }
 
     /**
@@ -588,7 +751,86 @@ public class OutfitRecommendationService {
     private StylistOutput callLlmStylist(Long userId, AiConfigService.ResolvedAiCredentials creds, List<ScoredItem> scored,
                                          WeatherVo weather, String scene, OutfitDto.RecommendRequest req,
                                          WardrobeItem anchor, OutfitPlan basePlan, UserPreference pref, BigDecimal budget) {
-        // Select top <=12 role-diverse items for High-Res Visual Contact Sheet (anchor always first)
+        LlmPromptPrep prep = prepareLlmPromptAndSheet(userId, scored, weather, scene, req, anchor, basePlan, pref, budget);
+
+        JsonNode json = null;
+        boolean usedVisualReview = false;
+        if (creds.visionActive() && prep.sheet != null && prep.sheet.dataUri() != null
+                && creds.visionModel() != null && !creds.visionModel().isBlank()) {
+            try {
+                json = llmClient.curateOutfitPlanWithContactSheet(creds, prep.prompt, prep.sheet.dataUri());
+                if (json != null && json.path("selectedItemIds").isArray() && !json.path("selectedItemIds").isEmpty()) {
+                    usedVisualReview = true;
+                } else {
+                    json = null;
+                }
+            } catch (Exception ve) {
+                log.warn("VLM contact-sheet review unavailable ({}), falling back to text stylist", ve.getMessage());
+            }
+        }
+        if (json == null) {
+            if (!creds.active()) {
+                return null;
+            }
+            json = llmClient.curateOutfitPlan(creds, prep.prompt);
+        }
+
+        return parseSingleStylistJson(json, prep.itemById, anchor, usedVisualReview);
+    }
+
+    private List<StylistOutput> callLlmStylistBatch(Long userId, AiConfigService.ResolvedAiCredentials creds, List<ScoredItem> scored,
+                                                    WeatherVo weather, String scene, OutfitDto.RecommendRequest req,
+                                                    WardrobeItem anchor, OutfitPlan basePlan, UserPreference pref,
+                                                    BigDecimal budget, int targetCount) {
+        LlmPromptPrep prep = prepareLlmPromptAndSheet(userId, scored, weather, scene, req, anchor, basePlan, pref, budget);
+        JsonNode json = null;
+        boolean usedVisualReview = false;
+        if (creds.visionActive() && prep.sheet != null && prep.sheet.dataUri() != null
+                && creds.visionModel() != null && !creds.visionModel().isBlank()) {
+            try {
+                json = llmClient.curateOutfitBatchWithContactSheet(creds, prep.prompt, prep.sheet.dataUri(), targetCount);
+                if (json != null && ((json.path("plans").isArray() && !json.path("plans").isEmpty())
+                        || (json.path("selectedItemIds").isArray() && !json.path("selectedItemIds").isEmpty()))) {
+                    usedVisualReview = true;
+                } else {
+                    json = null;
+                }
+            } catch (Exception ve) {
+                log.warn("VLM contact-sheet batch curation unavailable ({}), falling back to text batch stylist", ve.getMessage());
+            }
+        }
+        if (json == null) {
+            if (!creds.active()) {
+                return Collections.emptyList();
+            }
+            json = llmClient.curateOutfitBatch(creds, prep.prompt, targetCount);
+        }
+
+        List<StylistOutput> out = new ArrayList<>();
+        if (json != null && json.path("plans").isArray()) {
+            for (JsonNode planNode : json.path("plans")) {
+                StylistOutput parsed = parseSingleStylistJson(planNode, prep.itemById, anchor, usedVisualReview);
+                if (parsed != null) {
+                    out.add(parsed);
+                }
+                if (out.size() >= targetCount) break;
+            }
+        } else if (json != null && json.path("selectedItemIds").isArray()) {
+            StylistOutput parsed = parseSingleStylistJson(json, prep.itemById, anchor, usedVisualReview);
+            if (parsed != null) out.add(parsed);
+        }
+        return out;
+    }
+
+    private record LlmPromptPrep(
+            OutfitContactSheetService.ContactSheet sheet,
+            String prompt,
+            Map<Long, WardrobeItem> itemById
+    ) {}
+
+    private LlmPromptPrep prepareLlmPromptAndSheet(Long userId, List<ScoredItem> scored, WeatherVo weather,
+                                                   String scene, OutfitDto.RecommendRequest req, WardrobeItem anchor,
+                                                   OutfitPlan basePlan, UserPreference pref, BigDecimal budget) {
         List<WardrobeItem> sheetItems = selectDiverseContactSheetItems(scored, anchor, weather.getTemp(), req.getUserQuery(), 12);
         OutfitContactSheetService.ContactSheet sheet = contactSheetService.buildContactSheet(userId, sheetItems);
         Map<Long, String> idToSheetTag = new HashMap<>();
@@ -640,37 +882,19 @@ public class OutfitRecommendationService {
         prompt.append("按个性化公式打分排序后的候选衣橱 JSON（其中 sheetTag 对应附图的 #编号）：\n")
                 .append(jsonUtils.toJson(candidates));
 
-        // Prefer VLM Visual Contact Sheet curation; gracefully degrade to text chatModel if vision fails
-        JsonNode json = null;
-        boolean usedVisualReview = false;
-        if (creds.visionActive() && sheet != null && sheet.dataUri() != null
-                && creds.visionModel() != null && !creds.visionModel().isBlank()) {
-            try {
-                json = llmClient.curateOutfitPlanWithContactSheet(creds, prompt.toString(), sheet.dataUri());
-                if (json != null && json.path("selectedItemIds").isArray() && !json.path("selectedItemIds").isEmpty()) {
-                    usedVisualReview = true;
-                } else {
-                    json = null;
-                }
-            } catch (Exception ve) {
-                log.warn("VLM contact-sheet review unavailable ({}), falling back to text stylist", ve.getMessage());
-            }
-        }
-        if (json == null) {
-            if (!creds.active()) {
-                return null;
-            }
-            json = llmClient.curateOutfitPlan(creds, prompt.toString());
-        }
-
         Map<Long, WardrobeItem> itemById = scored.stream()
                 .collect(Collectors.toMap(s -> s.item.getId(), s -> s.item, (a, b) -> a));
         if (anchor != null) {
             itemById.put(anchor.getId(), anchor);
         }
+        return new LlmPromptPrep(sheet, prompt.toString(), itemById);
+    }
 
+    private StylistOutput parseSingleStylistJson(JsonNode json, Map<Long, WardrobeItem> itemById,
+                                                WardrobeItem anchor, boolean usedVisualReview) {
+        if (json == null || json.isMissingNode() || json.isNull()) return null;
         List<Long> selectedIds = new ArrayList<>();
-        if (json != null && json.path("selectedItemIds").isArray()) {
+        if (json.path("selectedItemIds").isArray()) {
             for (JsonNode idNode : json.path("selectedItemIds")) {
                 long id = idNode.asLong(-1);
                 if (itemById.containsKey(id) && !selectedIds.contains(id)) {
@@ -681,13 +905,11 @@ public class OutfitRecommendationService {
         if (anchor != null && !selectedIds.contains(anchor.getId())) {
             selectedIds.add(0, anchor.getId());
         }
-
-        // Category deduplication + dress vs top/bottom exclusivity sanity guard
         selectedIds = sanitizeSelectedIds(selectedIds, itemById, anchor != null ? anchor.getId() : null);
         if (selectedIds.isEmpty()) return null;
 
         List<OutfitDto.MissingSlotVo> missing = new ArrayList<>();
-        if (json != null && json.path("missingItems").isArray()) {
+        if (json.path("missingItems").isArray()) {
             for (JsonNode m : json.path("missingItems")) {
                 String cat = wardrobeService.normalizeCategory(m.path("category").asText("outerwear"));
                 String name = m.path("name").asText("建议补充单品");
@@ -703,11 +925,9 @@ public class OutfitRecommendationService {
                         .build());
             }
         }
-        String title = json != null ? json.path("themeTitle").asText("AI 定制 · 杂志级穿搭") : "AI 定制 · 杂志级穿搭";
-        String reasoning = json != null
-                ? json.path("aiReasoning").asText("已结合实时天气与个人风格权重从衣橱中优先挑选高匹配单品完成协同搭配。")
-                : "已结合实时天气与个人风格权重从衣橱中优先挑选高匹配单品完成协同搭配。";
-        double score = json != null ? Math.max(82.0, Math.min(99.0, json.path("matchScore").asDouble(95.0))) : 95.0;
+        String title = json.path("themeTitle").asText("AI 定制 · 杂志级穿搭");
+        String reasoning = json.path("aiReasoning").asText("已结合实时天气与个人风格权重从衣橱中优先挑选高匹配单品完成协同搭配。");
+        double score = Math.max(82.0, Math.min(99.0, json.path("matchScore").asDouble(95.0)));
         return new StylistOutput(title, selectedIds, missing, reasoning, score, usedVisualReview);
     }
 
@@ -841,30 +1061,33 @@ public class OutfitRecommendationService {
             );
         }
 
+        Set<Long> excludeSet = req.getExcludeItemIds() != null
+                ? new HashSet<>(req.getExcludeItemIds()) : Collections.emptySet();
+
         String q = Objects.toString(req.getUserQuery(), "").trim();
         if ("nl_query".equals(triggerType) && !q.isBlank()) {
             List<StyleCluster> activeClusters = detectActiveClusters(scene, q);
             if (!activeClusters.isEmpty()) {
                 StyleCluster primary = activeClusters.get(0);
                 if ("interview_office".equals(primary.key())) {
-                    pickBest(scored, wardrobe, chosen, "outerwear", "西装", "风衣");
-                    pickBest(scored, wardrobe, chosen, "top", "衬衫", "白T");
+                    pickBest(scored, wardrobe, chosen, "outerwear", "西装", "风衣", excludeSet);
+                    pickBest(scored, wardrobe, chosen, "top", "衬衫", "白T", excludeSet);
                     if (!chosen.containsKey("dress") && !isOnePieceEntity(chosen.get("top"))) {
-                        pickBest(scored, wardrobe, chosen, "bottom", "西装", "阔腿");
+                        pickBest(scored, wardrobe, chosen, "bottom", "西装", "阔腿", excludeSet);
                     }
-                    pickBest(scored, wardrobe, chosen, "shoes", "乐福", "皮鞋");
-                    pickBest(scored, wardrobe, chosen, "bag", "托特", "通勤");
+                    pickBest(scored, wardrobe, chosen, "shoes", "乐福", "皮鞋", excludeSet);
+                    pickBest(scored, wardrobe, chosen, "bag", "托特", "通勤", excludeSet);
                     List<OutfitDto.MissingSlotVo> missing = chosen.containsKey("outerwear") ? Collections.emptyList() : List.of(trenchMissing());
                     return new StylistOutput("利落松弛 · 互联网面试", orderedIds(chosen), missing,
                             "针对「" + q + "」诉求，选用柔和廓形外套内搭极简上装与垂感阔腿裤，干练克制又具审美松弛感。", 97.0);
                 }
                 if ("casual_retro".equals(primary.key())) {
-                    pickBest(scored, wardrobe, chosen, "top", "白T", "条纹");
+                    pickBest(scored, wardrobe, chosen, "top", "白T", "条纹", excludeSet);
                     if (!chosen.containsKey("dress") && !isOnePieceEntity(chosen.get("top"))) {
-                        pickBest(scored, wardrobe, chosen, "bottom", "牛仔", "阔腿");
+                        pickBest(scored, wardrobe, chosen, "bottom", "牛仔", "阔腿", excludeSet);
                     }
-                    pickBest(scored, wardrobe, chosen, "shoes", "德训", "运动");
-                    pickBest(scored, wardrobe, chosen, "bag", "马鞍", "托特");
+                    pickBest(scored, wardrobe, chosen, "shoes", "德训", "运动", excludeSet);
+                    pickBest(scored, wardrobe, chosen, "bag", "马鞍", "托特", excludeSet);
                     return new StylistOutput("周末咖啡馆 · 复古松弛", orderedIds(chosen), List.of(suedeMissing()),
                             "围绕「" + q + "」松弛复古氛围，用直筒牛仔与德训鞋打底，整体干净克制。", 94.5);
                 }
@@ -889,8 +1112,6 @@ public class OutfitRecommendationService {
         }
 
         // Default daily_weather driven recommendation
-        Set<Long> excludeSet = req.getExcludeItemIds() != null
-                ? new HashSet<>(req.getExcludeItemIds()) : Collections.emptySet();
         int temp = weather.getTemp();
         if (temp >= 25) {
             pickBest(scored, wardrobe, chosen, "top", "白T", "纯白", excludeSet);
@@ -1024,6 +1245,17 @@ public class OutfitRecommendationService {
 
         List<OutfitDto.ProductVo> products = commerceMatchService.findByIds(jsonUtils.toLongList(plan.getRecommendedProductIds()));
         return buildPlanVo(plan, wardrobe, null, products, false);
+    }
+
+    public void recordDislikeFeedback(Long userId, Long planId) {
+        OutfitPlan plan = requireOwnedPlan(userId, planId);
+        List<WardrobeItem> wardrobe = wardrobeItemMapper.selectList(
+                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+        List<Long> rejectedIds = jsonUtils.toLongList(plan.getItemIds());
+        List<WardrobeItem> involved = wardrobe.stream()
+                .filter(w -> rejectedIds.contains(w.getId()))
+                .collect(Collectors.toList());
+        preferenceService.recordOutfitFeedback(userId, null, involved, 0.05, 0.06, 0.08);
     }
 
     public OutfitDto.PlanVo dislikePlan(Long userId, Long planId) {

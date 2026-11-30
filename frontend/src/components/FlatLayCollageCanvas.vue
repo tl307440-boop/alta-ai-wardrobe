@@ -14,7 +14,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  (e: 'save-layout', nodes: CollageNode[]): void;
+  (e: 'save-layout', nodes: CollageNode[], silent?: boolean): void;
   (e: 'swap-slot', slotKey: string, currentItemId: number): void;
   (e: 'remove-slot', itemId: number): void;
   (e: 'open-add-item'): void;
@@ -346,7 +346,30 @@ function resetAutoLayout() {
   toast.show('已重置为杂志全身平铺构图');
 }
 
+let autoSaveTimer: number | null = null;
+function clearAutoSaveTimer() {
+  if (autoSaveTimer !== null) {
+    window.clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
+}
+
+watch(
+  () => [hasUnsavedChanges.value, studioOpen.value, props.plan.id] as const,
+  ([dirty, inStudio]) => {
+    clearAutoSaveTimer();
+    if (!dirty || inStudio) return;
+    autoSaveTimer = window.setTimeout(() => {
+      if (hasUnsavedChanges.value && !studioOpen.value) {
+        emit('save-layout', nodes.value.map((n) => ({ ...n })), true);
+        hasUnsavedChanges.value = false;
+      }
+    }, 1200);
+  }
+);
+
 function handleSave() {
+  clearAutoSaveTimer();
   emit('save-layout', nodes.value.map((n) => ({ ...n })));
   hasUnsavedChanges.value = false;
 }
@@ -390,6 +413,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  clearAutoSaveTimer();
   window.removeEventListener('keydown', onWindowKeydown);
 });
 
@@ -398,9 +422,10 @@ function handleStudioUpdateNodes(nextNodes: CollageNode[]) {
   hasUnsavedChanges.value = true;
 }
 
-function handleStudioSave(nextNodes: CollageNode[]) {
+function handleStudioSave(nextNodes: CollageNode[], silent = false) {
+  clearAutoSaveTimer();
   nodes.value = nextNodes.map((n) => ({ ...n }));
-  emit('save-layout', nodes.value.map((n) => ({ ...n })));
+  emit('save-layout', nodes.value.map((n) => ({ ...n })), silent);
   hasUnsavedChanges.value = false;
 }
 

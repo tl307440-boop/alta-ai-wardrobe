@@ -209,3 +209,23 @@ CREATE TABLE IF NOT EXISTS `try_on_job` (
   CONSTRAINT `fk_tryon_job_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_tryon_job_plan` FOREIGN KEY (`plan_id`) REFERENCES `outfit_plan` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='AI上身预览异步任务与历史记录表';
+
+-- 10. 通用 AI 异步任务表 (ai_async_job: 棚拍重建 / AI捏模特等持久化长任务)
+CREATE TABLE IF NOT EXISTS `ai_async_job` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '任务主键ID',
+  `user_id` BIGINT NOT NULL COMMENT '所属用户ID',
+  `job_type` VARCHAR(40) NOT NULL COMMENT '任务类型：FLATLAY_RECONSTRUCT/CUSTOM_MODEL_GEN',
+  `status` VARCHAR(20) NOT NULL DEFAULT 'PROCESSING' COMMENT '状态：QUEUED/PROCESSING/SUCCEEDED/FAILED',
+  `title` VARCHAR(160) DEFAULT NULL COMMENT '任务可读标题',
+  `client_ref_key` VARCHAR(120) DEFAULT NULL COMMENT '前端本地关联标识（如单品uid或模特类型）',
+  `stage_label` VARCHAR(120) DEFAULT NULL COMMENT '当前阶段描述',
+  `progress_hint` INT NOT NULL DEFAULT 10 COMMENT '服务端阶段进度提示0..100',
+  `result_json` TEXT DEFAULT NULL COMMENT '成功结果JSON',
+  `error_message` VARCHAR(500) DEFAULT NULL COMMENT '失败原因说明',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_ai_job_user_created` (`user_id`, `created_at`),
+  KEY `idx_ai_job_user_type_status` (`user_id`, `job_type`, `status`),
+  CONSTRAINT `fk_ai_job_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='通用AI耗时异步任务持久化表';

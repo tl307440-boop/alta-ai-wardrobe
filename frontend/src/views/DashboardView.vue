@@ -7,6 +7,7 @@ import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
 import type { CollageNode, InspoLook, InspoLookPiece, OutfitPlanVo, PlanSlot } from '@/types';
 import AppIcon from '@/components/AppIcon.vue';
+import AltaProgressBar from '@/components/AltaProgressBar.vue';
 import GarmentVisual from '@/components/GarmentVisual.vue';
 import InspoLookModal from '@/components/InspoLookModal.vue';
 import InspoPieceModal from '@/components/InspoPieceModal.vue';
@@ -343,8 +344,14 @@ async function handleToggleInspoLike(lookId: string) {
                 :disabled="shuffling || lookbookStore.loading"
                 class="inline-flex items-center justify-center gap-1.5 px-5 py-3 rounded-full bg-[#F5F5F5] hover:bg-[#EBEBEB] text-black text-[13.5px] font-medium transition active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                <AppIcon name="refresh" :size="15" :class="shuffling ? 'animate-spin' : ''" />
-                {{ shuffling ? '换搭中…' : '换一换' }}
+                <AppIcon name="refresh" :size="15" :class="shuffling || lookbookStore.loading ? 'animate-spin' : ''" />
+                <span>{{ shuffling || lookbookStore.loading ? '换搭中…' : '换一换' }}</span>
+                <span
+                  v-if="lookbookStore.candidateQueue.length > 0 && !shuffling && !lookbookStore.loading"
+                  class="font-mono text-[10.5px] text-[#666666]"
+                >
+                  {{ lookbookStore.candidatePoolMeta.index }}/{{ lookbookStore.candidatePoolMeta.total }}
+                </span>
               </button>
               <button
                 type="button"
@@ -357,6 +364,13 @@ async function handleToggleInspoLike(lookId: string) {
                 {{ wearingToday ? '记录中…' : alreadyWornToday ? '今日已穿这套' : '就穿这套' }}
               </button>
             </div>
+            <AltaProgressBar
+              v-if="lookbookStore.generatingStage.active"
+              :progress="lookbookStore.generatingStage.progress"
+              :label="lookbookStore.generatingStage.label"
+              :elapsed-sec="lookbookStore.generatingStage.elapsedSec"
+              variant="inline"
+            />
           </div>
         </div>
 
@@ -513,8 +527,8 @@ async function handleToggleInspoLike(lookId: string) {
                 :disabled="shuffling || lookbookStore.loading"
                 class="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full bg-[#F5F5F5] active:bg-[#EBEBEB] text-black text-[13.5px] font-medium transition disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                <AppIcon name="refresh" :size="15" :class="shuffling ? 'animate-spin' : ''" />
-                {{ shuffling ? '换搭中…' : '换一换' }}
+                <AppIcon name="refresh" :size="15" :class="shuffling || lookbookStore.loading ? 'animate-spin' : ''" />
+                <span>{{ shuffling || lookbookStore.loading ? '换搭中…' : '换一换' }}</span>
               </button>
               <button
                 type="button"
@@ -527,6 +541,13 @@ async function handleToggleInspoLike(lookId: string) {
                 {{ wearingToday ? '记录中…' : alreadyWornToday ? '今日已穿这套' : '就穿这套' }}
               </button>
             </div>
+            <AltaProgressBar
+              v-if="lookbookStore.generatingStage.active"
+              :progress="lookbookStore.generatingStage.progress"
+              :label="lookbookStore.generatingStage.label"
+              :elapsed-sec="lookbookStore.generatingStage.elapsedSec"
+              variant="inline"
+            />
           </div>
         </div>
       </div>

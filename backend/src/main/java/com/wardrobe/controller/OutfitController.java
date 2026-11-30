@@ -30,6 +30,12 @@ public class OutfitController {
         return Result.ok(outfitService.recommend(UserContextHolder.getUserId(), body));
     }
 
+    @PostMapping("/outfit/recommend/batch")
+    public Result<List<OutfitDto.PlanVo>> recommendBatch(@RequestBody(required = false) OutfitDto.RecommendRequest req) {
+        OutfitDto.RecommendRequest body = req != null ? req : new OutfitDto.RecommendRequest();
+        return Result.ok(outfitService.recommendBatch(UserContextHolder.getUserId(), body));
+    }
+
     @PostMapping("/outfit/critique")
     public Result<OutfitDto.OutfitCritiqueVo> critiqueOutfit(
             @RequestParam("file") MultipartFile file,
@@ -152,6 +158,12 @@ public class OutfitController {
     public Result<OutfitDto.PlanVo> dislikePlan(@PathVariable Long id) {
         return Result.ok("已记录避雷偏好并为你重新生成替代方案",
                 outfitService.dislikePlan(UserContextHolder.getUserId(), id));
+    }
+
+    @PostMapping("/outfit/plans/{id}/dislike-feedback")
+    public Result<Void> dislikeFeedback(@PathVariable Long id) {
+        outfitService.recordDislikeFeedback(UserContextHolder.getUserId(), id);
+        return Result.ok("已记录偏好反馈", null);
     }
 
     @DeleteMapping("/outfit/plans/{id}")

@@ -3,9 +3,13 @@ import { computed, reactive, ref, watch } from 'vue';
 import { aiConfigApi } from '@/api/modules';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useToastStore } from '@/stores/toast';
+import { useSimulatedProgress } from '@/composables/useSimulatedProgress';
 import { AI_PROVIDER_PRESETS } from '@/utils/constants';
 import type { AiTestResult } from '@/types';
 import AppIcon from './AppIcon.vue';
+import AltaProgressBar from './AltaProgressBar.vue';
+
+const AI_CFG_DRAFT_KEY = 'alta_ai_cfg_draft_v1';
 
 const wardrobeStore = useWardrobeStore();
 const toast = useToastStore();
@@ -39,6 +43,24 @@ const testing = ref(false);
 const uploadingRef = ref(false);
 const refFileInput = ref<HTMLInputElement | null>(null);
 const testResult = ref<AiTestResult | null>(null);
+const testProgress = useSimulatedProgress(
+  [
+    { at: 0, label: '正在验证主模型文本对话通道…' },
+    { at: 35, label: '正在测试多模态视觉识图通路…' },
+    { at: 70, label: '正在检测云端生图 / 百炼 VTON 通道…' },
+  ],
+  7500
+);
+let cfgHydrating = false;
+let cfgDraftTimer: number | null = null;
+
+function clearNonSensitiveDraft() {
+  try {
+    sessionStorage.removeItem(AI_CFG_DRAFT_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 const ACTIVE_VTON_MODELS = ['qwen-image-2.1-pro', 'qwen-image-2.1-turbo', 'qwen-image-3.0-pro', 'wan2.7-image-pro'] as const;
 const normalizeClientVtonModel = (raw?: string | null) => {
@@ -66,6 +88,7 @@ watch(
   () => wardrobeStore.aiConfig,
   (cfg) => {
     if (!cfg) return;
+    cfgHydrating = true;
     form.providerName = cfg.providerName || 'dashscope';
     form.baseUrl = cfg.baseUrl || 'https://dashscope.aliyuncs.com/compatible-mode/v1';
     form.visionModel = cfg.visionModel || 'qwen-vl-max';
@@ -78,11 +101,79 @@ watch(
     form.vtonProvider = cfg.vtonProvider || 'dashscope';
     form.vtonModel = normalizeClientVtonModel(cfg.vtonModel);
     form.vtonPublicBaseUrl = cfg.vtonPublicBaseUrl || '';
-    if (cfg.visionBaseUrl || cfg.hasVisionApiKey) {
+    // Restore non-sensitive editable draft fields if user navigated away before clicking Save
+    try {
+      const raw = sessionStorage.getItem(AI_CFG_DRAFT_KEY);
+      if (raw) {
+        const draft = JSON.parse(raw);
+        if (draft && typeof draft === 'object') {
+          if (typeof draft.providerName === 'string') form.providerName = draft.providerName;
+          if (typeof draft.baseUrl === 'string') form.baseUrl = draft.baseUrl;
+          if (typeof draft.visionModel === 'string') form.visionModel = draft.visionModel;
+          if (typeof draft.visionBaseUrl === 'string') form.visionBaseUrl = draft.visionBaseUrl;
+          if (typeof draft.chatModel === 'string') form.chatModel = draft.chatModel;
+          if (typeof draft.imageModel === 'string') form.imageModel = draft.imageModel;
+          if (typeof draft.imageBaseUrl === 'string') form.imageBaseUrl = draft.imageBaseUrl;
+          if (typeof draft.enabled === 'boolean') form.enabled = draft.enabled;
+          if (typeof draft.vtonEnabled === 'boolean') form.vtonEnabled = draft.vtonEnabled;
+          if (typeof draft.vtonModel === 'string') form.vtonModel = normalizeClientVtonModel(draft.vtonModel);
+          if (typeof draft.vtonPublicBaseUrl === 'string') form.vtonPublicBaseUrl = draft.vtonPublicBaseUrl;
+        }
+      }
+    } catch {
+      // Ignore corrupt draft
+    }
+    if (cfg.visionBaseUrl || cfg.hasVisionApiKey || form.visionBaseUrl) {
       showVisionOverride.value = true;
     }
+    window.setTimeout(() => {
+      cfgHydrating = false;
+    }, 0);
   },
   { immediate: true }
+);
+
+// Persist ONLY non-sensitive config fields across tab switches (never write plaintext API keys to storage)
+watch(
+  () => [
+    form.providerName,
+    form.baseUrl,
+    form.visionModel,
+    form.visionBaseUrl,
+    form.chatModel,
+    form.imageModel,
+    form.imageBaseUrl,
+    form.enabled,
+    form.vtonEnabled,
+    form.vtonModel,
+    form.vtonPublicBaseUrl,
+  ],
+  () => {
+    if (cfgHydrating) return;
+    if (cfgDraftTimer !== null) window.clearTimeout(cfgDraftTimer);
+    cfgDraftTimer = window.setTimeout(() => {
+      try {
+        sessionStorage.setItem(
+          AI_CFG_DRAFT_KEY,
+          JSON.stringify({
+            providerName: form.providerName,
+            baseUrl: form.baseUrl,
+            visionModel: form.visionModel,
+            visionBaseUrl: form.visionBaseUrl,
+            chatModel: form.chatModel,
+            imageModel: form.imageModel,
+            imageBaseUrl: form.imageBaseUrl,
+            enabled: form.enabled,
+            vtonEnabled: form.vtonEnabled,
+            vtonModel: form.vtonModel,
+            vtonPublicBaseUrl: form.vtonPublicBaseUrl,
+          })
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, 300);
+  }
 );
 
 const isMainDeepSeek = computed(() => /api\.deepseek\.com/i.test(form.baseUrl));
@@ -195,6 +286,7 @@ async function handleSave() {
     form.visionApiKey = '';
     form.imageApiKey = '';
     form.vtonApiKey = '';
+    clearNonSensitiveDraft();
     toast.show('多通道模型路由与加密 API Key 已保存并在服务端生效');
   } catch (e: any) {
     toast.show(e.message || '保存配置失败');
@@ -261,6 +353,7 @@ async function handleClearVtonKey() {
 async function handleTest() {
   testing.value = true;
   testResult.value = null;
+  testProgress.start('正在分通道验证各模型连通性…');
   try {
     testResult.value = await aiConfigApi.test({
       channel: 'all',
@@ -277,8 +370,10 @@ async function handleTest() {
       vtonApiKey: form.vtonApiKey.trim() || undefined,
       vtonModel: form.vtonModel,
     });
+    await testProgress.finish();
     toast.show(testResult.value.success ? '服务端已检通道全部连通成功' : testResult.value.message);
   } catch (e: any) {
+    testProgress.fail();
     testResult.value = {
       success: false,
       latencyMs: 0,
@@ -969,6 +1064,14 @@ async function handleClearReference() {
         </div>
       </div>
     </div>
+
+    <AltaProgressBar
+      v-if="testing"
+      :progress="testProgress.progress.value"
+      :label="testProgress.label.value"
+      :elapsed-sec="testProgress.elapsedSec.value"
+      variant="inline"
+    />
 
     <!-- Actions -->
     <div class="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-black/[0.08]">

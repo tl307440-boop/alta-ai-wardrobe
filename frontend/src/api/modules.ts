@@ -1,5 +1,6 @@
 import http, { unwrap } from './http';
 import type {
+  AiAsyncJob,
   AiModelConfig,
   AiTestResult,
   AuthResponse,
@@ -102,7 +103,7 @@ export const aiConfigApi = {
     vtonEnabled?: boolean;
     vtonApiKey?: string;
     vtonModel?: string;
-  }) => unwrap<AiTestResult>(http.post('/ai-config/test', payload || {})),
+  }) => unwrap<AiTestResult>(http.post('/ai-config/test', payload || {}, { timeout: 60000 })),
   uploadModelReference: (file: File) => {
     const fd = new FormData();
     fd.append('file', file);
@@ -116,8 +117,21 @@ export const aiConfigApi = {
   listCustomModels: () => unwrap<CustomStudioModel[]>(http.get('/ai-config/custom-models')),
   generateCustomModel: (payload: { archetype: string; customPrompt?: string }) =>
     unwrap<CustomStudioModel>(http.post('/ai-config/custom-models/generate', payload, { timeout: 150000 })),
+  submitCustomModelJob: (payload: { archetype: string; customPrompt?: string }) =>
+    unwrap<AiAsyncJob<CustomStudioModel>>(
+      http.post('/ai-config/custom-models/generate/jobs', payload, { timeout: 30000 })
+    ),
   deleteCustomModel: (filename: string) =>
     unwrap<void>(http.delete(`/ai-config/custom-models/${encodeURIComponent(filename)}`)),
+};
+
+export const aiJobsApi = {
+  list: (jobType?: string, limit = 20) =>
+    unwrap<AiAsyncJob[]>(
+      http.get('/ai-jobs', { params: { ...(jobType ? { jobType } : {}), limit } })
+    ),
+  get: (id: number) => unwrap<AiAsyncJob>(http.get(`/ai-jobs/${id}`)),
+  remove: (id: number) => unwrap<void>(http.delete(`/ai-jobs/${id}`)),
 };
 
 export const weatherApi = {
@@ -137,12 +151,14 @@ export const visionApi = {
     unwrap<ItemRecognitionResult>(
       http.post('/vision/recognize-item', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 90000,
       })
     ),
   detectItems: (formData: FormData) =>
     unwrap<ItemsDetectionResult>(
       http.post('/vision/detect-items', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 90000,
       })
     ),
   storeItemImage: (formData: FormData) =>
@@ -158,10 +174,18 @@ export const visionApi = {
         timeout: 150000,
       })
     ),
+  submitFlatLayJob: (formData: FormData) =>
+    unwrap<AiAsyncJob<FlatLayReconstructResult>>(
+      http.post('/vision/reconstruct-flatlay/jobs', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 60000,
+      })
+    ),
   analyzeInspiration: (formData: FormData) =>
     unwrap<InspirationAnalyzeResult>(
       http.post('/vision/analyze-inspiration', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 90000,
       })
     ),
 };
@@ -181,7 +205,24 @@ export const outfitApi = {
     weatherCity?: string;
     reviveIdle?: boolean;
     excludeItemIds?: number[];
-  }) => unwrap<OutfitPlanVo>(http.post('/outfit/recommend', payload)),
+    candidateCount?: number;
+  }) => unwrap<OutfitPlanVo>(http.post('/outfit/recommend', payload, { timeout: 90000 })),
+  recommendBatch: (payload: {
+    triggerType?: string;
+    sceneTag?: string;
+    userQuery?: string;
+    anchorItemId?: number;
+    budgetLimit?: number;
+    refineInstruction?: string;
+    basePlanId?: number;
+    weatherTemp?: number;
+    weatherCondition?: string;
+    weatherIcon?: string;
+    weatherCity?: string;
+    reviveIdle?: boolean;
+    excludeItemIds?: number[];
+    candidateCount?: number;
+  }) => unwrap<OutfitPlanVo[]>(http.post('/outfit/recommend/batch', payload, { timeout: 90000 })),
   swapSlot: (planId: number, payload: { category: string; excludeItemIds?: number[] }) =>
     unwrap<OutfitPlanVo>(http.post(`/outfit/plans/${planId}/swap-slot`, payload)),
   saveCollageLayout: (planId: number, nodes: CollageNode[]) =>
@@ -239,7 +280,9 @@ export const outfitApi = {
   toggleFavorite: (planId: number) =>
     unwrap<OutfitPlanVo>(http.patch(`/outfit/plans/${planId}/favorite`)),
   dislikePlan: (planId: number) =>
-    unwrap<OutfitPlanVo>(http.post(`/outfit/plans/${planId}/dislike`)),
+    unwrap<OutfitPlanVo>(http.post(`/outfit/plans/${planId}/dislike`, undefined, { timeout: 90000 })),
+  dislikeFeedback: (planId: number) =>
+    unwrap<void>(http.post(`/outfit/plans/${planId}/dislike-feedback`)),
   deletePlan: (planId: number) => unwrap<void>(http.delete(`/outfit/plans/${planId}`)),
   listHistory: (month?: string) =>
     unwrap<HistoryRecord[]>(http.get('/outfit/history', { params: month ? { month } : undefined })),

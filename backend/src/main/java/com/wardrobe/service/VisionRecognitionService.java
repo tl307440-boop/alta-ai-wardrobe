@@ -20,6 +20,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.math.BigDecimal;
 import java.util.*;
+import java.util.function.BiConsumer;
 
 @Slf4j
 @Service
@@ -354,7 +355,28 @@ public class VisionRecognitionService {
                 log.warn("Optional cropFile ignored during flat-lay reconstruction: {}", e.getMessage());
             }
         }
+        return reconstructGarmentFlatLayValidated(userId, validatedSource, validatedCrop, validatedCutout,
+                name, category, color, material, styleTags, removeWhiteBg, null);
+    }
 
+    /**
+     * Thread-safe validated-bytes entrypoint shared by sync and async flat-lay reconstruction.
+     * Callers on HTTP threads must validate MultipartFile into StoredImage before invoking on worker threads.
+     */
+    public VisionDto.FlatLayReconstructVo reconstructGarmentFlatLayValidated(Long userId,
+                                                                             StorageService.StoredImage validatedSource,
+                                                                             StorageService.StoredImage validatedCrop,
+                                                                             StorageService.StoredImage validatedCutout,
+                                                                             String name,
+                                                                             String category,
+                                                                             String color,
+                                                                             String material,
+                                                                             String styleTags,
+                                                                             boolean removeWhiteBg,
+                                                                             BiConsumer<String, Integer> stageReporter) {
+        if (validatedSource == null || validatedSource.bytes() == null || validatedSource.bytes().length == 0) {
+            throw new BusinessException(ErrorCode.IMAGE_INVALID, "请上传有效服装图片后再进行棚拍重建");
+        }
         AiConfigService.ResolvedAiCredentials creds = aiConfigService.resolveForUser(userId);
         if (!creds.vtonActive() && !creds.imageActive()) {
             throw new BusinessException(ErrorCode.PARAM_INVALID,
@@ -383,6 +405,7 @@ public class VisionRecognitionService {
         }
         String primaryDataUri = storageService.toDataUri(primaryCond.bytes(), "image/jpeg");
 
+        if (stageReporter != null) stageReporter.accept("正在提取服装视觉锚点…", 22);
         MultimodalLlmClient.FlatLayVisualAnchor anchor = llmClient.describeGarmentForFlatLay(
                 creds, primaryDataUri, safeName, catLabel, safeColor, "cutout_only".equals(refMode));
         log.info("Starting flat-lay reconstruction: item={}, category={}, refMode={}, grayBg={}, grounded={}",
@@ -393,6 +416,7 @@ public class VisionRecognitionService {
         String generalPrompt = buildFlatLayPromptBilingual(
                 safeName, catLabel, safeColor, safeMaterial, safeStyles, refMode, primaryCond.usedGrayBackdrop(), anchor);
 
+        if (stageReporter != null) stageReporter.accept("正在调用 AI 重绘平整棚拍图…", 52);
         byte[] generatedBytes = null;
         String engineUsed = null;
         Exception lastErr = null;
@@ -436,6 +460,7 @@ public class VisionRecognitionService {
             throw new BusinessException(ErrorCode.AI_UPSTREAM_ERROR, "AI 棚拍单品重建失败：" + reason);
         }
 
+        if (stageReporter != null) stageReporter.accept("正在执行棚拍去白底与存档…", 86);
         StorageService.StoredImage whiteBgStored = storageService.storeGeneratedImageBytes(userId, generatedBytes, "flatlay_bg");
         String studioUrl = whiteBgStored.url();
         boolean transparentCutout = false;
@@ -703,6 +728,13 @@ public class VisionRecognitionService {
             }
         }
         return MODEL_ARCHETYPES.get("sweet_pure");
+    }
+
+    public String resolveArchetypeLabel(String rawArchetype) {
+        String key = (rawArchetype != null && !rawArchetype.isBlank())
+                ? rawArchetype.trim().toLowerCase(Locale.ROOT)
+                : "sweet_pure";
+        return MODEL_ARCHETYPES.getOrDefault(key, MODEL_ARCHETYPES.get("sweet_pure")).label();
     }
 
     private AiConfigDto.CustomModelVo toCustomModelVo(Long userId, String filename, ModelArchetypeSpec spec, String engineUsed) {

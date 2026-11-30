@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { aiConfigApi } from '@/api/modules';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
+import { useAiJobsStore } from '@/stores/aiJobs';
 import { useToastStore } from '@/stores/toast';
+import { computeAsymptoticProgress, resolveStageLabel } from '@/composables/useSimulatedProgress';
 import type { CustomStudioModel, OutfitPlanVo, TryOnJob, VisualPieceFeature } from '@/types';
 import AppIcon from './AppIcon.vue';
+import AltaProgressBar from './AltaProgressBar.vue';
 import GarmentVisual from './GarmentVisual.vue';
 
 const props = defineProps<{
@@ -16,6 +18,7 @@ const props = defineProps<{
 const router = useRouter();
 const wardrobeStore = useWardrobeStore();
 const lookbookStore = useLookbookStore();
+const aiJobsStore = useAiJobsStore();
 const toast = useToastStore();
 
 const TRYON_QC_STORAGE_KEY = 'alta_tryon_qc_enabled';
@@ -88,14 +91,31 @@ const MODEL_ARCHETYPE_OPTIONS = [
   { key: 'male_salt', label: '盐系男模', hint: '干净少年 · 顺毛短发 · 182cm' },
 ] as const;
 
-const customModels = ref<CustomStudioModel[]>([]);
+const customModels = computed<CustomStudioModel[]>(() => aiJobsStore.customModels);
 const previewOpen = ref(false);
 const previewModelId = ref<string>('');
 const previewZoomFace = ref(false);
 const customModalOpen = ref(false);
 const customArchetype = ref<string>('sweet_pure');
 const customModelPrompt = ref('');
-const generatingCustomModel = ref(false);
+const submittingCustomModel = ref(false);
+const activeCustomModelJob = computed(() =>
+  aiJobsStore.activeJobs.find((j) => j.jobType === 'CUSTOM_MODEL_GEN') || null
+);
+const generatingCustomModel = computed(() => submittingCustomModel.value || !!activeCustomModelJob.value);
+const customModelProgress = computed(() => {
+  const job = activeCustomModelJob.value;
+  if (!job) return submittingCustomModel.value ? 12 : 0;
+  const started = job.createdAt ? new Date(job.createdAt).getTime() : nowTick.value;
+  const elapsedMs = Number.isNaN(started) ? 0 : Math.max(0, nowTick.value - started);
+  return Math.max(job.progressHint || 20, computeAsymptoticProgress(elapsedMs, 28000, 18));
+});
+const customModelElapsedSec = computed(() => {
+  const job = activeCustomModelJob.value;
+  if (!job?.createdAt) return 0;
+  const started = new Date(job.createdAt).getTime();
+  return Number.isNaN(started) ? 0 : Math.max(0, Math.floor((nowTick.value - started) / 1000));
+});
 const deletingModelFilename = ref<string | null>(null);
 
 const STYLE_PRESETS = [
@@ -128,6 +148,31 @@ const elapsedSeconds = computed(() => {
   if (Number.isNaN(started)) return 0;
   return Math.max(1, Math.floor((nowTick.value - started) / 1000));
 });
+
+const tryOnProgress = computed(() => {
+  if (!isGenerating.value) return 0;
+  const expected = vtonReady.value ? 38000 : 32000;
+  return computeAsymptoticProgress(elapsedSeconds.value * 1000, expected, 8);
+});
+
+const tryOnStageLabel = computed(() =>
+  resolveStageLabel(
+    tryOnProgress.value,
+    vtonReady.value
+      ? [
+          { at: 0, label: '正在转换模特与单品为白底高清 JPEG Base64…' },
+          { at: 28, label: '正在调用百炼 VTON 1:1 融合衣橱单品…' },
+          { at: 68, label: '正在运行 VLM 质检核验服饰与配饰还原度…' },
+          { at: 88, label: '正在写入高清成图与解析报告并永久存档…' },
+        ]
+      : [
+          { at: 0, label: `正在通过 VLM 解析本套 ${props.plan.slots.length} 件单品特征…` },
+          { at: 35, label: '正在融合参考图与场景光影合成杂志大片…' },
+          { at: 72, label: '正在运行 VLM 质检防翻车验收…' },
+          { at: 90, label: '即将完成，正在永久存档…' },
+        ]
+  )
+);
 
 const selectedJob = computed<TryOnJob | null>(() => {
   if (lookbookStore.selectedTryOnJobId) {
@@ -287,22 +332,25 @@ async function handleGenerateCustomModel() {
     );
     return;
   }
-  generatingCustomModel.value = true;
+  submittingCustomModel.value = true;
   try {
-    const created = await aiConfigApi.generateCustomModel({
+    const job = await aiJobsStore.submitCustomModelJob({
       archetype: customArchetype.value,
       customPrompt: customModelPrompt.value.trim() || undefined,
     });
-    customModels.value = [created, ...customModels.value.filter((m) => m.id !== created.id)];
-    selectedModelPreset.value = created.id;
-    customModalOpen.value = false;
     customModelPrompt.value = '';
-    toast.show(`专属模特「${created.label}」已生成并设为当前试穿模特`);
-    openModelPreview(created.id);
+    if (job.status === 'SUCCEEDED' && job.result?.id) {
+      selectedModelPreset.value = job.result.id;
+      customModalOpen.value = false;
+      openModelPreview(job.result.id);
+    } else {
+      customModalOpen.value = false;
+      toast.show('专属模特任务已入后台队列，可切页浏览其他页面，完成后自动通知并收入模特库');
+    }
   } catch (e: any) {
     toast.show(e?.message || 'AI 生成专属模特失败');
   } finally {
-    generatingCustomModel.value = false;
+    submittingCustomModel.value = false;
   }
 }
 
@@ -310,8 +358,7 @@ async function handleDeleteCustomModel(item: ModelShowcaseItem) {
   if (!item.filename || deletingModelFilename.value) return;
   deletingModelFilename.value = item.filename;
   try {
-    await aiConfigApi.deleteCustomModel(item.filename);
-    customModels.value = customModels.value.filter((m) => m.filename !== item.filename);
+    await aiJobsStore.deleteCustomModel(item.filename);
     if (selectedModelPreset.value === item.id) {
       selectedModelPreset.value = modelRefUrl.value ? 'user' : '/alta/models/female-sweet.jpg';
     }
@@ -466,12 +513,9 @@ watch(
 
 onMounted(() => {
   void lookbookStore.refreshTryOnJobs();
-  void aiConfigApi
-    .listCustomModels()
-    .then((list) => {
-      customModels.value = list || [];
-    })
-    .catch(() => {});
+  if (!aiJobsStore.modelsLoaded) {
+    void aiJobsStore.refreshCustomModels();
+  }
   window.addEventListener('keydown', onLightboxKeydown);
   ticker = window.setInterval(() => {
     nowTick.value = Date.now();
@@ -866,20 +910,14 @@ function downloadPreview() {
           <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
           <span>JOB #{{ activeJobForPlan?.id || '...' }} · 已耗时 {{ elapsedSeconds }}s</span>
         </div>
-        <div class="text-[14px] font-semibold text-black">
-          {{
-            vtonReady
-              ? elapsedSeconds <= 6
-                ? '正在转换模特与衣橱原图为白底高清 JPEG Base64，提交百炼多图融合…'
-                : '阿里云百炼正在 1:1 像素级融合全套真实衣物与模特身形，完成后自动存档…'
-              : elapsedSeconds <= 6
-                ? `正在通过 VLM 解析本套 ${plan.slots.length} 件单品的领型、面料与版型特征…`
-                : '正在融合视觉特征与单品参考图，合成杂志级全身试穿大片…'
-          }}
+        <div class="w-full max-w-sm">
+          <AltaProgressBar
+            :progress="tryOnProgress"
+            :label="tryOnStageLabel"
+            :elapsed-sec="elapsedSeconds"
+            sublabel="任务已持久化到数据库，现在刷新页面或去逛衣橱/灵感广场都不会中断，完成后自动落盘存档。"
+          />
         </div>
-        <p class="text-[12px] text-[#666666] max-w-sm leading-relaxed">
-          任务已持久化到数据库，<strong>现在刷新页面或去逛衣橱/灵感广场都不会中断</strong>，完成后将自动落盘存档。
-        </p>
       </div>
 
       <!-- Result Showcase -->
@@ -1417,14 +1455,22 @@ function downloadPreview() {
             />
           </div>
 
+          <AltaProgressBar
+            v-if="generatingCustomModel"
+            :progress="customModelProgress"
+            :label="activeCustomModelJob?.stageLabel || '正在生成 3:4 全身棚拍专属模特…'"
+            :elapsed-sec="customModelElapsedSec"
+            sublabel="后台持久化渲染中，关闭弹窗或切换页面均不会中断。"
+            variant="inline"
+          />
+
           <div class="flex items-center justify-end gap-2 pt-2 border-t border-black/[0.06]">
             <button
               type="button"
-              :disabled="generatingCustomModel"
               @click="customModalOpen = false"
-              class="px-4 py-2 rounded-full bg-[#F5F5F5] hover:bg-[#EAEAEA] text-black text-[12.5px] font-medium transition disabled:opacity-50"
+              class="px-4 py-2 rounded-full bg-[#F5F5F5] hover:bg-[#EAEAEA] text-black text-[12.5px] font-medium transition"
             >
-              取消
+              {{ generatingCustomModel ? '后台运行并关闭' : '取消' }}
             </button>
             <button
               type="button"
@@ -1434,7 +1480,7 @@ function downloadPreview() {
             >
               <AppIcon v-if="generatingCustomModel" name="loader" :size="13" class="animate-spin" />
               <AppIcon v-else name="sparkles" :size="13" />
-              {{ generatingCustomModel ? '正在生成专属模特…' : '立即生成并预览' }}
+              {{ generatingCustomModel ? '后台生成中…' : '立即生成并预览' }}
             </button>
           </div>
         </div>

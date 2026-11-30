@@ -1,4 +1,5 @@
 <script setup lang="ts">
+defineOptions({ name: 'WardrobeView' });
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useWardrobeStore } from '@/stores/wardrobe';
