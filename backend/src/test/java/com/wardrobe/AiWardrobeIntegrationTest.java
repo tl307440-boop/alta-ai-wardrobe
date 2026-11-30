@@ -1732,4 +1732,208 @@ class AiWardrobeIntegrationTest {
                 .andExpect(jsonPath("$.data.hasImageApiKey").value(false))
                 .andExpect(jsonPath("$.data.imageUnsupportedOnMain").value(true));
     }
+
+    @Test
+    void testTryOnSixItemsRealPriorityLegwearPromptAndTruthfulQcStatus() throws Exception {
+        String username = "vton_6item_" + System.currentTimeMillis();
+        MvcResult regRes = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "username", username,
+                                "password", "TestPass123!",
+                                "nickname", "SixItemTester",
+                                "loadStarterPack", false
+                        ))))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode regData = objectMapper.readTree(regRes.getResponse().getContentAsString()).path("data");
+        String token = regData.path("token").asText();
+        long userId = regData.path("userInfo").path("id").asLong();
+
+        mockMvc.perform(put("/api/ai-config")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "providerName", "dashscope",
+                                "baseUrl", "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                                "apiKey", "sk-dashscope-6item-1234",
+                                "visionModel", "qwen-vl-max",
+                                "chatModel", "qwen-plus",
+                                "enabled", true,
+                                "vtonEnabled", true,
+                                "vtonProvider", "dashscope",
+                                "vtonModel", "qwen-image-2.1-pro"
+                        ))))
+                .andExpect(status().isOk());
+
+        // Insert 5 real wardrobe items (intentionally NO outerwear, so weatherTemp=10 adds a missing=true outerwear)
+        java.util.function.Function<String[], WardrobeItem> mkItem = arr -> {
+            WardrobeItem w = new WardrobeItem();
+            w.setUserId(userId);
+            w.setName(arr[0]);
+            w.setCategory(arr[1]);
+            w.setColor(arr[2]);
+            w.setColorHex(arr[3]);
+            w.setSeason("[\"spring\",\"autumn\"]");
+            w.setThickness(Integer.parseInt(arr[4]));
+            w.setSvgType(arr[5]);
+            w.setProcessedImageUrl(arr[6]);
+            w.setOriginalImageUrl(arr[6]);
+            w.setSourceType("photo");
+            w.setStyleTags("[\"温柔韩系\",\"甜美少女\"]");
+            w.setWearCount(0);
+            return w;
+        };
+        java.util.List<WardrobeItem> realItems = List.of(
+                mkItem.apply(new String[]{"香槟米真丝缎面法式垂感衬衫", "top", "燕麦", "#DFD3C3", "1", "tshirt", "/alta/pieces/white-shirt.webp"}),
+                mkItem.apply(new String[]{"燕麦细格纹系带高腰JK百褶超短裙", "bottom", "燕麦", "#C9B99F", "2", "pleated_skirt", "/alta/pieces/beige-pleated-skirt.webp"}),
+                mkItem.apply(new String[]{"法式米白尖头珍珠绊带猫跟单鞋", "shoes", "米白", "#F3EDE2", "1", "heels", "/alta/pieces/demo-p54-cutout.png"}),
+                mkItem.apply(new String[]{"甜美萝莉蕾丝蝴蝶结爱心手提包", "bag", "柔粉", "#F4C2CE", "1", "tote_bag", "/alta/pieces/demo-p62-cutout.png"}),
+                mkItem.apply(new String[]{"法式蕾丝蝴蝶结吊带过膝黑丝袜", "accessory", "炭黑", "#1E1E1E", "1", "socks", "/alta/pieces/demo-p54-cutout.png"})
+        );
+        for (WardrobeItem wi : realItems) {
+            wardrobeItemMapper.insert(wi);
+        }
+
+        // Mock recommend LLM cleanly to return fallback deterministic plan + cold weather missing outerwear
+        MvcResult recRes = mockMvc.perform(post("/api/outfit/recommend")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "triggerType", "daily_weather",
+                                "weatherTemp", 10
+                        ))))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode recPlan = objectMapper.readTree(
+                recRes.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8)).path("data");
+        long planId = recPlan.path("id").asLong();
+
+        java.util.Set<Long> includedIds = new java.util.HashSet<>();
+        boolean hasMissingOuterwear = false;
+        for (JsonNode s : recPlan.path("slots")) {
+            includedIds.add(s.path("item").path("id").asLong());
+            if ("outerwear".equals(s.path("slotKey").asText()) && s.path("missing").asBoolean(false)) {
+                hasMissingOuterwear = true;
+            }
+        }
+        assertThat(hasMissingOuterwear).isTrue();
+
+        for (WardrobeItem wi : realItems) {
+            if (!includedIds.contains(wi.getId())) {
+                mockMvc.perform(post("/api/outfit/plans/" + planId + "/items")
+                                .header("Authorization", "Bearer " + token)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(objectMapper.writeValueAsString(Map.of("itemId", wi.getId()))))
+                        .andExpect(status().isOk());
+            }
+        }
+
+        // Subcase A: 6-item outfit -> 5 real items sent to VTON ahead of missing=true outerwear,
+        // attempt 1 has score=80, passed=true, summary="黑丝袜配饰缺失" (no missingSlots field),
+        // must force retry, inject stocking placement fix, and select attempt 2 even with lower score=78!
+        java.util.List<String> capturedPromptsA = new java.util.ArrayList<>();
+        java.util.List<java.util.List<String>> capturedGarmentNamesA = new java.util.ArrayList<>();
+        org.mockito.Mockito.reset(dashScopeVtonClient, llmClient);
+        when(llmClient.toCompactVisionDataUri(anyString(), anyString(), any()))
+                .thenReturn("data:image/jpeg;base64,/9j/4AAQSkZJRg==");
+        when(dashScopeVtonClient.runMultiImageTryOn(anyString(), anyString(), anyString(), anyList(), anyString()))
+                .thenAnswer(inv -> {
+                    @SuppressWarnings("unchecked")
+                    java.util.List<DashScopeVtonClient.GarmentImageInput> garments =
+                            (java.util.List<DashScopeVtonClient.GarmentImageInput>) inv.getArgument(3);
+                    capturedGarmentNamesA.add(garments.stream().map(DashScopeVtonClient.GarmentImageInput::name).toList());
+                    capturedPromptsA.add(inv.getArgument(4));
+                    byte[] fakeOut = new byte[160];
+                    System.arraycopy(VALID_PNG_BYTES, 0, fakeOut, 0, VALID_PNG_BYTES.length);
+                    return new DashScopeVtonClient.VtonResult(fakeOut, "https://oss.example/subcase-a.png", "task-a", "qwen-image-2.1-pro");
+                });
+
+        JsonNode qcMissingAccScore80 = objectMapper.readTree("""
+                {
+                  "passed": true,
+                  "score": 80,
+                  "summary": "人物面部发型与参考一致，外套、衬衫、格纹裙颜色版型基本还原，黑丝袜配饰缺失。",
+                  "issues": ["腿部落裸，未见清单要求的黑色蕾丝蝴蝶结过膝丝袜"],
+                  "correctionHint": ""
+                }
+                """);
+        JsonNode qcAllWornScore78 = objectMapper.readTree("""
+                {
+                  "passed": true,
+                  "score": 78,
+                  "summary": "人物一致且包含黑丝袜在内全部单品均完整呈现",
+                  "issues": [],
+                  "missingSlots": [],
+                  "correctionHint": ""
+                }
+                """);
+        when(llmClient.verifyTryOnQuality(any(), anyString(), anyList()))
+                .thenReturn(qcMissingAccScore80)
+                .thenReturn(qcAllWornScore78);
+
+        MvcResult tryOnResA = mockMvc.perform(post("/api/outfit/plans/" + planId + "/try-on")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "modelPreset", "/alta/models/female-sweet.jpg",
+                                "enableQualityCheck", true
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.visualReport.referencedGarmentCount").value(5))
+                .andExpect(jsonPath("$.data.visualReport.qualityCheckExecuted").value(true))
+                .andExpect(jsonPath("$.data.visualReport.qualityCheckPassed").value(true))
+                .andExpect(jsonPath("$.data.visualReport.qualityScore").value(78))
+                .andExpect(jsonPath("$.data.visualReport.qualityRetryCount").value(1))
+                .andExpect(jsonPath("$.data.visualReport.pieces[?(@.slotKey=='accessory')].vtonApplied").value(org.hamcrest.Matchers.contains(true)))
+                .andExpect(jsonPath("$.data.visualReport.pieces[?(@.slotKey=='accessory')].vtonStatus").value(org.hamcrest.Matchers.contains("applied")))
+                .andExpect(jsonPath("$.data.visualReport.pieces[?(@.slotKey=='bag')].vtonApplied").value(org.hamcrest.Matchers.contains(true)))
+                .andExpect(jsonPath("$.data.visualReport.pieces[?(@.slotKey=='outerwear')].vtonApplied").value(org.hamcrest.Matchers.contains(false)))
+                .andExpect(jsonPath("$.data.visualReport.pieces[?(@.slotKey=='outerwear')].vtonStatus").value(org.hamcrest.Matchers.contains("text_reference")))
+                .andReturn();
+        assertThat(tryOnResA.getResponse().getStatus()).isEqualTo(200);
+        assertThat(capturedGarmentNamesA).hasSize(2);
+        assertThat(capturedGarmentNamesA.get(0)).hasSize(5);
+        assertThat(capturedGarmentNamesA.get(0)).contains("甜美萝莉蕾丝蝴蝶结爱心手提包", "法式蕾丝蝴蝶结吊带过膝黑丝袜");
+        assertThat(capturedPromptsA.get(0)).contains("严禁双腿裸露或光腿出镜", "手提或单肩/斜挎", "【超出参考图上限的文字搭配补充】");
+        assertThat(capturedPromptsA.get(1)).contains("法式蕾丝蝴蝶结吊带过膝黑丝袜", "严禁光腿/裸腿出镜");
+
+        // Subcase B: Both attempts still omit "accessory" -> must NOT mark accessory as 1:1 实穿!
+        org.mockito.Mockito.reset(dashScopeVtonClient, llmClient);
+        when(llmClient.toCompactVisionDataUri(anyString(), anyString(), any()))
+                .thenReturn("data:image/jpeg;base64,/9j/4AAQSkZJRg==");
+        when(dashScopeVtonClient.runMultiImageTryOn(anyString(), anyString(), anyString(), anyList(), anyString()))
+                .thenAnswer(inv -> {
+                    byte[] fakeOut = new byte[160];
+                    System.arraycopy(VALID_PNG_BYTES, 0, fakeOut, 0, VALID_PNG_BYTES.length);
+                    return new DashScopeVtonClient.VtonResult(fakeOut, "https://oss.example/subcase-b.png", "task-b", "qwen-image-2.1-pro");
+                });
+        JsonNode qcStillMissingAcc = objectMapper.readTree("""
+                {
+                  "passed": false,
+                  "score": 80,
+                  "summary": "主体穿搭还原良好，黑丝袜仍缺失",
+                  "issues": ["双腿依然裸露，未穿着过膝黑丝袜"],
+                  "missingSlots": ["accessory"],
+                  "correctionHint": "在双腿加上过膝黑丝袜"
+                }
+                """);
+        when(llmClient.verifyTryOnQuality(any(), anyString(), anyList()))
+                .thenReturn(qcStillMissingAcc)
+                .thenReturn(qcStillMissingAcc);
+
+        mockMvc.perform(post("/api/outfit/plans/" + planId + "/try-on")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "modelPreset", "/alta/models/female-sweet.jpg",
+                                "enableQualityCheck", true
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.visualReport.qualityCheckPassed").value(false))
+                .andExpect(jsonPath("$.data.visualReport.qualityMissingSlots").value(org.hamcrest.Matchers.contains("accessory")))
+                .andExpect(jsonPath("$.data.visualReport.pieces[?(@.slotKey=='accessory')].vtonApplied").value(org.hamcrest.Matchers.contains(false)))
+                .andExpect(jsonPath("$.data.visualReport.pieces[?(@.slotKey=='accessory')].vtonStatus").value(org.hamcrest.Matchers.contains("missing")))
+                .andExpect(jsonPath("$.data.visualReport.pieces[?(@.slotKey=='accessory')].vtonStatusNote").isNotEmpty());
+    }
 }
