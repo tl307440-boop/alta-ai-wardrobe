@@ -371,6 +371,71 @@ const activePiece = computed(
   () => displayPieces.value.find((p) => p.slotKey === activePieceSlotKey.value) || null
 );
 
+const LEGWEAR_RE = /(丝袜|黑丝|白丝|渔网|过膝袜|吊带袜|连裤袜|打底袜|打底裤袜|长筒袜|大腿袜|堆堆袜|中筒袜|小腿袜|袜套|长袜|短袜|袜子|stocking|tights|pantyhose|garter|socks)/i;
+const OMISSION_CLAUSE_RE = /(缺失|未见|未呈现|未穿|没穿|漏画|遗漏|缺少|未佩戴|未背|未提|未携带|光腿|裸腿|腿部裸露|腿部落裸|未出现)/;
+
+function isPieceFlaggedMissingInLegacyQc(piece: VisualPieceFeature): boolean {
+  const report = selectedJob.value?.visualReport;
+  if (!report?.qualityCheckExecuted) return false;
+  const sources = [...(report.qualityIssues || []), report.qualitySummary || ''].filter(Boolean);
+  if (!sources.length) return false;
+  const pieceText = `${piece.name || ''} ${piece.slotLabel || ''}`.toLowerCase();
+  const isLegwear = LEGWEAR_RE.test(pieceText);
+  const slotKey = (piece.slotKey || '').toLowerCase();
+  for (const src of sources) {
+    for (const rawClause of src.split(/[,，。；;]+/)) {
+      const clause = rawClause.trim();
+      if (!clause || !OMISSION_CLAUSE_RE.test(clause)) continue;
+      if (isLegwear && (LEGWEAR_RE.test(clause) || /(光腿|裸腿|腿部裸露|腿部落裸)/.test(clause))) {
+        return true;
+      }
+      if (slotKey === 'bag' && /(包袋|手提包|单肩包|斜挎包|腋下包|托特包|背包|爱心包|马鞍包|水桶包|链条包|拎包|小包|包包|未背|未提)/.test(clause)) {
+        return true;
+      }
+      if (piece.slotLabel && clause.includes(piece.slotLabel)) {
+        return true;
+      }
+      if (piece.name && clause.toLowerCase().includes(piece.name.toLowerCase())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function resolvePieceBadge(piece: VisualPieceFeature): { label: string; cls: string; note: string } | null {
+  const missingSlots = selectedJob.value?.visualReport?.qualityMissingSlots || [];
+  if (piece.vtonStatus === 'missing' || missingSlots.includes(piece.slotKey) || (!piece.vtonStatus && isPieceFlaggedMissingInLegacyQc(piece))) {
+    return {
+      label: '未呈现',
+      cls: 'bg-amber-50 text-amber-800 border border-amber-200',
+      note: piece.vtonStatusNote || 'VLM 质检报告已提示本次成图未能呈现该单品',
+    };
+  }
+  if (piece.vtonStatus === 'applied' || (piece.vtonApplied && piece.vtonStatus !== 'text_reference')) {
+    return {
+      label: '1:1 实穿',
+      cls: 'bg-black text-white',
+      note: '已作为 1:1 参考原图融入本次试穿',
+    };
+  }
+  if (piece.vtonStatus === 'text_reference') {
+    return {
+      label: '文字融入',
+      cls: 'bg-[#EDEDED] text-[#555555]',
+      note: piece.vtonStatusNote || '超出 5 件参考图上限，已通过文字描述融入画面',
+    };
+  }
+  if (selectedJob.value?.visualReport?.engineType === 'dashscope_vton') {
+    return {
+      label: '搭配参考',
+      cls: 'bg-[#EDEDED] text-[#666666]',
+      note: piece.vtonStatusNote || '未参与本次 1:1 参考图融合，仅作搭配参考',
+    };
+  }
+  return null;
+}
+
 const bodyZonePosition = computed(() => {
   switch (activePieceSlotKey.value) {
     case 'outerwear':
@@ -831,7 +896,11 @@ function downloadPreview() {
             >
               <span class="w-8 h-8 rounded-full border-2 border-white bg-black/25 ring-2 ring-black/60 animate-pulse" />
               <span class="px-2.5 py-0.5 rounded-full bg-black/85 text-white text-[10.5px] font-medium whitespace-nowrap backdrop-blur-sm shadow-sm">
-                {{ activePiece.slotLabel }} · {{ activePiece.name }}
+                {{
+                  resolvePieceBadge(activePiece)?.label === '未呈现'
+                    ? `${activePiece.slotLabel} · 未成功呈现（质检已捕获）`
+                    : `${activePiece.slotLabel} · ${activePiece.name}`
+                }}
               </span>
             </div>
 
@@ -886,16 +955,12 @@ function downloadPreview() {
                 </div>
                 <span class="mt-1 text-[10px] font-medium text-black truncate w-full text-center">{{ piece.slotLabel }}</span>
                 <span
-                  v-if="piece.vtonApplied"
-                  class="mt-0.5 px-1.5 py-0.2 rounded-full bg-black text-white text-[9px] font-medium"
+                  v-if="resolvePieceBadge(piece)"
+                  :title="resolvePieceBadge(piece)!.note"
+                  class="mt-0.5 px-1.5 py-0.2 rounded-full text-[9px] font-medium"
+                  :class="resolvePieceBadge(piece)!.cls"
                 >
-                  1:1 实穿
-                </span>
-                <span
-                  v-else-if="selectedJob?.visualReport?.engineType === 'dashscope_vton'"
-                  class="mt-0.5 px-1.5 py-0.2 rounded-full bg-[#EDEDED] text-[#666666] text-[9px]"
-                >
-                  搭配参考
+                  {{ resolvePieceBadge(piece)!.label }}
                 </span>
               </button>
             </div>
@@ -1018,19 +1083,22 @@ function downloadPreview() {
                   <div class="flex items-center gap-1.5 flex-wrap">
                     <span class="font-medium text-black">{{ piece.name }}</span>
                     <span
-                      v-if="piece.vtonApplied"
-                      class="px-1.5 py-0.2 rounded-full bg-black text-white text-[9.5px] font-medium"
+                      v-if="resolvePieceBadge(piece)"
+                      :title="resolvePieceBadge(piece)!.note"
+                      class="px-1.5 py-0.2 rounded-full text-[9.5px] font-medium"
+                      :class="resolvePieceBadge(piece)!.cls"
                     >
-                      1:1 实穿
-                    </span>
-                    <span
-                      v-else-if="selectedJob?.visualReport?.engineType === 'dashscope_vton'"
-                      class="px-1.5 py-0.2 rounded-full bg-[#EDEDED] text-[#666666] text-[9.5px]"
-                    >
-                      搭配参考
+                      {{ resolvePieceBadge(piece)!.label }}
                     </span>
                   </div>
                   <span class="text-[#666666]">{{ piece.zhSummary }}</span>
+                  <p
+                    v-if="piece.vtonStatusNote && (piece.vtonStatus === 'missing' || piece.vtonStatus === 'text_reference')"
+                    class="mt-0.5 text-[10.5px]"
+                    :class="piece.vtonStatus === 'missing' ? 'text-[#8A5A00]' : 'text-[#777777]'"
+                  >
+                    {{ piece.vtonStatusNote }}
+                  </p>
                 </div>
               </div>
             </div>

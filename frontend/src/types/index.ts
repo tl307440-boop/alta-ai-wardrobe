@@ -248,6 +248,8 @@ export interface VisualPieceFeature {
   enPrompt: string;
   visualGrounded: boolean;
   vtonApplied?: boolean;
+  vtonStatus?: 'applied' | 'missing' | 'text_reference' | 'not_applied' | string;
+  vtonStatusNote?: string | null;
 }
 
 export interface TryOnVisualReport {
@@ -266,6 +268,7 @@ export interface TryOnVisualReport {
   qualityRetryCount?: number;
   qualitySummary?: string | null;
   qualityIssues?: string[];
+  qualityMissingSlots?: string[];
 }
 
 export interface TryOnResult {

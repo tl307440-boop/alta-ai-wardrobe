@@ -101,6 +101,11 @@ public class OutfitDto {
         private String enPrompt;
         private boolean visualGrounded;
         private boolean vtonApplied;
+        /**
+         * applied | missing | text_reference | not_applied
+         */
+        private String vtonStatus;
+        private String vtonStatusNote;
     }
 
     @Data
@@ -123,6 +128,7 @@ public class OutfitDto {
         private Integer qualityRetryCount;
         private String qualitySummary;
         private List<String> qualityIssues;
+        private List<String> qualityMissingSlots;
     }
 
     @Data

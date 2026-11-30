@@ -744,21 +744,26 @@ public class MultimodalLlmClient {
         String systemPrompt = """
                 你是严格的虚拟试衣（VTON）视觉质检总监。你会收到一组参考图与最后一张【AI 生成试穿成图】：
                 - 通常 [图1] 为原模特参考图，[中间图] 为真实衣物单品原图，[最后一张图] 为需要验收的 AI 生成试穿效果图。
-                请对照原图从以下 4 项严格核查成图质量，仅返回合法 JSON，禁止输出 Markdown 围栏：
+                请对照清单逐件严格核查成图质量，仅返回合法 JSON，禁止输出 Markdown 围栏：
                 {
                   "passed": true,
                   "score": 90,
                   "summary": "18~38字中文质检总结，写明人物一致性与单品还原度",
                   "issues": [],
+                  "missingSlots": [],
                   "correctionHint": ""
                 }
                 核查标准：
                 1. 人物面部五官、发型与头身比例是否与[图1]自然一致（无明显换脸、多肢体或面部崩坏）；
-                2. 核心单品（上衣/外套/下装/连衣裙等）是否完整穿在身上，颜色、领型、版型、开合方式（拉链/纽扣）是否忠实还原未篡改；
+                2. 清单中的每一件指定单品（外套、上衣、连衣裙、下装、鞋履、袜类/丝袜配饰、包袋等）是否都真实呈现在成图对应身体部位上：
+                   - 特别注意核查腿部：若清单指定了丝袜/过膝袜/吊带袜/打底袜，而成图双腿裸露（光腿），必须判定为该配饰缺失！
+                   - 若清单指定了包袋，而成图模特未手提、肩背或斜挎包袋，必须判定为包袋缺失！
+                   - 外套/内搭/下装/鞋履的颜色、领型、版型、开合方式需忠实还原；
                 3. 全身构图自然完整（无异常截头/截脚或服饰融合穿帮）；
                 4. 画面干净无乱码文字、拼贴边框或水印。
                 判定要求：
-                - score 范围 0~100；存在明显单品穿错、颜色严重偏差、擅改款式、畸形或人脸严重漂移时，必须令 passed=false、score < 72，并在 issues 列出具体问题、在 correctionHint 给出简明重画修正指令（中文 15~45 字）。
+                - missingSlots：填写成图中**完全未能穿上或未能呈现**的单品槽位英文键（从 checklist 中给出的 slotKey 选取，如 "accessory"、"bag"、"outerwear"、"top"、"dress"、"bottom"、"shoes"；若全部穿在身上则返回 []）；仅细节轻微偏差但已穿着时不要列入 missingSlots。
+                - 只要 missingSlots 非空，或存在单品穿错、颜色严重偏差、擅改款式、畸形或人脸严重漂移，**必须令 passed=false**（即使主衣还原较好也不可判 passed=true）；存在严重错漏时 score < 72，并在 issues 列出具体问题、在 correctionHint 给出简明重画修正指令（中文 15~55 字）。
                 """;
         return callVisionForJson(creds, systemPrompt, checklistText, imageDataUris);
     }
