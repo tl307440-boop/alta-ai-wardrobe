@@ -56,6 +56,8 @@ public class StorageService {
 
     public record StoredImage(String url, String mimeType, byte[] bytes) {}
 
+    public record LocalizedCommunityImage(String url, String mimeType, int width, int height, byte[] bytes) {}
+
     public record StudioMattingResult(byte[] pngBytes, boolean succeeded) {}
 
     private record ValidatedImage(byte[] bytes, String ext, String mimeType) {}
@@ -268,6 +270,191 @@ public class StorageService {
             }
         }
         return null;
+    }
+
+    /**
+     * Strictly allows trusted Xiaohongshu / Rednote CDN HTTPS image downloads, validates magic bytes & size,
+     * reads natural pixel dimensions, and stores locally under /uploads/community/ to avoid hotlink expiry.
+     */
+    public LocalizedCommunityImage downloadAndStoreCommunityImage(String imageUrl, String prefix) {
+        if (imageUrl == null || imageUrl.isBlank()) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "图片链接不能为空");
+        }
+        URI uri;
+        try {
+            uri = URI.create(imageUrl.trim());
+        } catch (Exception e) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "非法的图片链接格式");
+        }
+        if (!"https".equalsIgnoreCase(uri.getScheme())) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "仅允许同步 HTTPS 小红书图片链接");
+        }
+        String host = uri.getHost();
+        if (!isTrustedXhsImageHost(host)) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "仅允许同步受信任的小红书图片域名");
+        }
+        try {
+            HttpClient client = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(6))
+                    .followRedirects(HttpClient.Redirect.NORMAL)
+                    .build();
+            HttpRequest req = HttpRequest.newBuilder(uri)
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Referer", "https://www.rednote.com/")
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36")
+                    .GET()
+                    .build();
+            HttpResponse<byte[]> res = client.send(req, HttpResponse.BodyHandlers.ofByteArray());
+            if (res.statusCode() < 200 || res.statusCode() >= 300 || res.body() == null) {
+                throw new BusinessException(ErrorCode.IMAGE_INVALID, "下载小红书封面图失败（HTTP " + res.statusCode() + "）");
+            }
+            return persistCommunityBytes(res.body(), prefix);
+        } catch (BusinessException be) {
+            throw be;
+        } catch (Exception e) {
+            throw new BusinessException(ErrorCode.IMAGE_INVALID, "拉取小红书封面图失败：" + e.getMessage());
+        }
+    }
+
+    /**
+     * Decodes Base64 or Data-URI community cover bytes, validates magic bytes & size, and stores under /uploads/community/.
+     */
+    public LocalizedCommunityImage storeCommunityBase64Image(String base64OrDataUri, String prefix) {
+        if (base64OrDataUri == null || base64OrDataUri.isBlank()) {
+            throw new BusinessException(ErrorCode.IMAGE_INVALID, "上传 Base64 图片数据不能为空");
+        }
+        String payload = base64OrDataUri.trim();
+        int commaIdx = payload.indexOf(',');
+        if (payload.startsWith("data:") && commaIdx > 0) {
+            payload = payload.substring(commaIdx + 1).trim();
+        }
+        byte[] bytes;
+        try {
+            bytes = Base64.getDecoder().decode(payload);
+        } catch (IllegalArgumentException e) {
+            throw new BusinessException(ErrorCode.IMAGE_INVALID, "Base64 图片格式非法");
+        }
+        return persistCommunityBytes(bytes, prefix);
+    }
+
+    /**
+     * Reads a community image (localized under /uploads/community/, user upload, or static /community/) for AI breakdown.
+     */
+    public StoredImage readCommunityImageForAi(Long userId, String publicUrl) {
+        if (publicUrl == null || publicUrl.isBlank()) {
+            return null;
+        }
+        String cleanUrl = publicUrl.trim();
+        if (userId != null && cleanUrl.startsWith("/uploads/user_" + userId + "/")) {
+            return readUserLocalUpload(userId, cleanUrl);
+        }
+        if (cleanUrl.startsWith("/uploads/community/")) {
+            String filename = cleanUrl.substring("/uploads/community/".length());
+            if (!filename.matches("^[a-zA-Z0-9._-]+$") || filename.contains("..")) {
+                return null;
+            }
+            Path commDir = rootDir.resolve("community").normalize();
+            Path resolved = commDir.resolve(filename).normalize();
+            if (!resolved.startsWith(commDir) || !Files.exists(resolved) || !Files.isRegularFile(resolved)) {
+                return null;
+            }
+            return readImageFile(resolved, cleanUrl);
+        }
+        if (cleanUrl.startsWith("/community/")) {
+            String filename = cleanUrl.substring("/community/".length());
+            if (!filename.matches("^[a-zA-Z0-9._-]+$") || filename.contains("..")) {
+                return null;
+            }
+            Path[] candidateDirs = new Path[]{
+                    Paths.get(frontendPublicDir != null ? frontendPublicDir : "../frontend/public", "community"),
+                    Paths.get("frontend", "public", "community"),
+                    Paths.get("..", "frontend", "public", "community")
+            };
+            for (Path dir : candidateDirs) {
+                Path normalizedDir = dir.toAbsolutePath().normalize();
+                Path resolved = normalizedDir.resolve(filename).normalize();
+                if (resolved.startsWith(normalizedDir) && Files.exists(resolved) && Files.isRegularFile(resolved)) {
+                    StoredImage img = readImageFile(resolved, cleanUrl);
+                    if (img != null) return img;
+                }
+            }
+        }
+        return readGarmentImageForAi(userId != null ? userId : 0L, cleanUrl);
+    }
+
+    private StoredImage readImageFile(Path resolved, String publicUrl) {
+        try {
+            byte[] bytes = Files.readAllBytes(resolved);
+            String ext = detectImageExtensionByMagicBytes(bytes);
+            if (ext == null) return null;
+            return new StoredImage(publicUrl, extToMime(ext), bytes);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private LocalizedCommunityImage persistCommunityBytes(byte[] bytes, String prefix) {
+        if (bytes == null || bytes.length < 12) {
+            throw new BusinessException(ErrorCode.IMAGE_INVALID, "社区图片字节为空或已损坏");
+        }
+        if (bytes.length > MAX_BYTES) {
+            throw new BusinessException(ErrorCode.IMAGE_INVALID, "社区图片大小超过 10MB 上限");
+        }
+        String ext = detectImageExtensionByMagicBytes(bytes);
+        if (ext == null) {
+            throw new BusinessException(ErrorCode.IMAGE_INVALID, "文件魔数校验失败：仅支持真实 JPG / PNG / WEBP 图片");
+        }
+        int width = 0;
+        int height = 0;
+        try {
+            BufferedImage img = ImageIO.read(new ByteArrayInputStream(bytes));
+            if (img != null) {
+                width = img.getWidth();
+                height = img.getHeight();
+            }
+        } catch (Exception ignored) {
+            // Keep 0x0 if codec fails; image bytes already magic-byte validated
+        }
+        try {
+            String safePrefix = (prefix != null && prefix.matches("^[a-zA-Z0-9_-]{1,20}$")) ? prefix : "comm";
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(bytes);
+            StringBuilder hex = new StringBuilder();
+            for (int i = 0; i < 8; i++) {
+                hex.append(String.format("%02x", digest[i]));
+            }
+            Path commDir = rootDir.resolve("community");
+            Files.createDirectories(commDir);
+            String filename = safePrefix + "_" + hex + "." + ext;
+            Path target = commDir.resolve(filename);
+            if (!Files.exists(target)) {
+                Files.write(target, bytes);
+            }
+            return new LocalizedCommunityImage("/uploads/community/" + filename, extToMime(ext), width, height, bytes);
+        } catch (Exception e) {
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR, "保存社区图片到本地失败：" + e.getMessage());
+        }
+    }
+
+    private String extToMime(String ext) {
+        return switch (ext) {
+            case "png" -> "image/png";
+            case "webp" -> "image/webp";
+            default -> "image/jpeg";
+        };
+    }
+
+    private boolean isTrustedXhsImageHost(String host) {
+        if (host == null || host.isBlank()) return false;
+        String h = host.toLowerCase(Locale.ROOT).trim();
+        if ("localhost".equals(h) || h.startsWith("127.") || h.startsWith("10.")
+                || h.startsWith("192.168.") || h.startsWith("172.")) {
+            return false;
+        }
+        return h.equals("xhscdn.com") || h.endsWith(".xhscdn.com")
+                || h.equals("rednotecdn.com") || h.endsWith(".rednotecdn.com")
+                || h.equals("xiaohongshu.com") || h.endsWith(".xiaohongshu.com")
+                || h.equals("rednote.com") || h.endsWith(".rednote.com");
     }
 
     public static boolean isLoopbackUrl(String url) {

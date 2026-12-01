@@ -1,0 +1,17 @@
+{
+  "altaBaseUrl": "http://localhost:8080",
+  "username": "demo_user",
+  "password": "Wardrobe2026!",
+  "siteBase": "https://www.xiaohongshu.com",
+  "queries": [
+    "温柔穿搭 女 OOTD",
+    "松弛休闲 穿搭 女 日常 OOTD",
+    "甜妹 穿搭 短裙 减龄 OOTD",
+    "日常洛丽塔 萝莉 甜美 穿搭",
+    "御姐 穿搭 气场 高跟 OOTD",
+    "纯欲 性感 短裙 穿搭",
+    "对镜拍 过膝袜 百褶短裙 OOTD"
+  ],
+  "maxPerQuery": 8,
+  "intervalMinutes": 120
+}

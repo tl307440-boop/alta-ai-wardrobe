@@ -116,11 +116,15 @@ public class VisionDto {
         private String svgType;
         private List<String> styleTags;
         private String keywords;
+        private String searchQuery;
+        private String matchSource; // wardrobe | catalog | external_fallback
+        private BoundingBox bbox;
         private int posX;
         private int posY;
         private WardrobeDto.ItemVo matchedWardrobe;
         private int similarity;
         private List<OutfitDto.ProductVo> products;
+        private List<com.wardrobe.common.ExternalSearchLinkBuilder.ExternalSearchLink> externalLinks;
     }
 
     @Data

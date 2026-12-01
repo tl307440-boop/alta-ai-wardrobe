@@ -523,11 +523,12 @@ public class MultimodalLlmClient {
                       "styleTags": ["极简通勤", "英伦风"],
                       "keywords": "米色 短款 双排扣 风衣",
                       "posX": 26,
-                      "posY": 28
+                      "posY": 28,
+                      "bbox": [0.15, 0.12, 0.55, 0.45]
                     }
                   ]
                 }
-                category 仅允许 outerwear / top / dress / bottom / shoes / bag / accessory；posX 和 posY 为 15~85 的百分比定位坐标。
+                category 仅允许 outerwear / top / dress / bottom / shoes / bag / accessory；posX 和 posY 为 15~85 的百分比定位坐标；bbox 为 [x, y, w, h] 归一化边界框（0..1，可准确框出单品便于裁剪搜图）。
                 """;
         String userText = "用户需求：" + (userQuery != null && !userQuery.isBlank() ? userQuery : "拆解全身搭配单品")
                 + "；单品预算上限：" + budgetStr + "元。请拆解图中单品并返回 JSON。";

@@ -229,3 +229,72 @@ CREATE TABLE IF NOT EXISTS `ai_async_job` (
   KEY `idx_ai_job_user_type_status` (`user_id`, `job_type`, `status`),
   CONSTRAINT `fk_ai_job_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='通用AI耗时异步任务持久化表';
+
+-- 11. 普通人日常穿搭社区帖子表 (community_post)
+CREATE TABLE IF NOT EXISTS `community_post` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '帖子主键ID',
+  `user_id` BIGINT DEFAULT NULL COMMENT '发帖用户ID（内置日常种子帖可为NULL）',
+  `author_name` VARCHAR(60) NOT NULL COMMENT '展示昵称',
+  `author_avatar` VARCHAR(500) DEFAULT NULL COMMENT '展示头像URL',
+  `source_type` VARCHAR(24) NOT NULL DEFAULT 'ootd_photo' COMMENT 'ootd_photo/flatlay/tryon/seed',
+  `title` VARCHAR(120) NOT NULL COMMENT '接地气口语标题',
+  `caption` VARCHAR(1000) DEFAULT NULL COMMENT '第一人称试穿与尺码心得',
+  `cover_image_url` VARCHAR(500) NOT NULL COMMENT '主图URL（/uploads/... 或本地静态图）',
+  `gender` VARCHAR(16) NOT NULL DEFAULT 'womens' COMMENT 'womens/mens/unisex',
+  `height_cm` INT DEFAULT NULL COMMENT '身高(cm)，用于同身高筛选',
+  `weight_kg` INT DEFAULT NULL COMMENT '可选体重(kg)',
+  `body_shape` VARCHAR(32) DEFAULT NULL COMMENT 'H型直筒/梨形曲线/苹果型/沙漏型/倒三角',
+  `color_season` VARCHAR(32) DEFAULT NULL COMMENT '暖春/冷夏/暖秋/冷冬/中性百搭',
+  `city` VARCHAR(40) DEFAULT NULL COMMENT '所在城市',
+  `weather_temp` INT DEFAULT NULL COMMENT '穿搭适用温度(°C)',
+  `scene_tag` VARCHAR(32) DEFAULT NULL COMMENT '通勤/周末/校园/约会/旅行/家居',
+  `budget_total` DECIMAL(10,2) DEFAULT NULL COMMENT '整套参考总价',
+  `hashtags_json` TEXT DEFAULT NULL COMMENT '标签数组JSON',
+  `worn_items_json` TEXT DEFAULT NULL COMMENT '穿着单品JSON',
+  `likes_count` INT NOT NULL DEFAULT 0 COMMENT '点赞数',
+  `comments_count` INT NOT NULL DEFAULT 0 COMMENT '评论数',
+  `restyles_count` INT NOT NULL DEFAULT 0 COMMENT '复刻次数',
+  `status` VARCHAR(16) NOT NULL DEFAULT 'PUBLISHED' COMMENT '状态：PUBLISHED/DELETED',
+  `source_platform` VARCHAR(24) DEFAULT 'alta' COMMENT '来源平台：alta/xhs',
+  `external_note_id` VARCHAR(120) DEFAULT NULL COMMENT '外站笔记去重ID',
+  `source_url` VARCHAR(500) DEFAULT NULL COMMENT '原帖跳转URL',
+  `image_width` INT DEFAULT NULL COMMENT '封面原图宽度(px)',
+  `image_height` INT DEFAULT NULL COMMENT '封面原图高度(px)',
+  `synced_at` DATETIME DEFAULT NULL COMMENT '外站同步时间戳',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '发布时间',
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_cpost_status_created` (`status`, `created_at`),
+  KEY `idx_cpost_height_body` (`height_cm`, `body_shape`),
+  KEY `idx_cpost_scene_temp` (`scene_tag`, `weather_temp`),
+  KEY `idx_cpost_ext_note` (`external_note_id`),
+  KEY `idx_cpost_user` (`user_id`),
+  CONSTRAINT `fk_cpost_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='普通人日常穿搭社区帖子表';
+
+-- 12. 社区点赞表 (community_like)
+CREATE TABLE IF NOT EXISTS `community_like` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+  `user_id` BIGINT NOT NULL COMMENT '点赞用户ID',
+  `post_id` BIGINT NOT NULL COMMENT '帖子ID',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '点赞时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_clike_user_post` (`user_id`, `post_id`),
+  KEY `idx_clike_post_created` (`post_id`, `created_at`),
+  CONSTRAINT `fk_clike_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_clike_post` FOREIGN KEY (`post_id`) REFERENCES `community_post` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='日常穿搭社区点赞表';
+
+-- 13. 社区评论表 (community_comment)
+CREATE TABLE IF NOT EXISTS `community_comment` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '评论主键ID',
+  `post_id` BIGINT NOT NULL COMMENT '所属帖子ID',
+  `user_id` BIGINT NOT NULL COMMENT '评论用户ID',
+  `author_name` VARCHAR(60) NOT NULL COMMENT '评论昵称',
+  `content` VARCHAR(500) NOT NULL COMMENT '评论正文',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '评论时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_ccomment_post_created` (`post_id`, `created_at`),
+  CONSTRAINT `fk_ccomment_post` FOREIGN KEY (`post_id`) REFERENCES `community_post` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_ccomment_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='日常穿搭社区持久化评论表';

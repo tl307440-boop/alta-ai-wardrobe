@@ -65,6 +65,34 @@ public class CommerceMatchService {
                 .collect(Collectors.toList());
     }
 
+    /**
+     * Strict category + budget product recall for Street-Snap matching:
+     * never falls back to unrelated categories and drops weak matches (&lt; 65),
+     * letting ExternalSearchLinkBuilder provide honest Taobao/JD/1688/PDD/XHS links instead.
+     */
+    public List<OutfitDto.ProductVo> matchProductsStrict(String category, String keywords, String color, BigDecimal budgetLimit, int limit) {
+        BigDecimal cap = budgetLimit != null ? budgetLimit : new BigDecimal("300");
+        LambdaQueryWrapper<MockProduct> qw = new LambdaQueryWrapper<MockProduct>()
+                .le(MockProduct::getPrice, cap);
+        if (category != null && !category.isBlank()) {
+            qw.eq(MockProduct::getCategory, category.trim());
+        }
+        List<MockProduct> candidates = mockProductMapper.selectList(qw);
+        if (candidates.isEmpty()) {
+            return Collections.emptyList();
+        }
+        String kwLower = Objects.toString(keywords, "").toLowerCase();
+        String colorLower = Objects.toString(color, "").toLowerCase();
+
+        return candidates.stream()
+                .map(p -> Map.entry(p, scoreProduct(p, category, kwLower, colorLower)))
+                .filter(e -> e.getValue() >= 65.0)
+                .sorted((a, b) -> Double.compare(b.getValue(), a.getValue()))
+                .limit(limit)
+                .map(e -> toVo(e.getKey()))
+                .collect(Collectors.toList());
+    }
+
     private double scoreProduct(MockProduct p, String category, String kwLower, String colorLower) {
         double score = 0;
         if (category != null && category.equalsIgnoreCase(p.getCategory())) score += 50;

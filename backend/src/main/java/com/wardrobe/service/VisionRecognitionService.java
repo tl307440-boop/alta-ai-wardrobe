@@ -198,7 +198,7 @@ public class VisionRecognitionService {
 
         MatchResult dup = findBestWardrobeMatch(userWardrobe,
                 new RawDetectedPiece(categoryToLabel(category), name, category, color, colorHex, svgType,
-                        tags, name + " " + color, 50, 50));
+                        tags, name + " " + color, 50, 50, null));
         // For wardrobe ingestion, only treat as a near-duplicate when silhouette AND color genuinely match (>= 92)
         if (dup != null && dup.similarity < 92) {
             dup = null;
@@ -753,6 +753,89 @@ public class VisionRecognitionService {
                 .build();
     }
 
+    /**
+     * Breaks down an already-stored community or street-snap image on demand (lazy VLM + smart keyword fallback),
+     * matching extracted garments against the caller's personal wardrobe and building 5-platform search links.
+     */
+    public VisionDto.InspirationAnalyzeVo breakdownStoredImage(Long userId,
+                                                               StorageService.StoredImage stored,
+                                                               String contextHint,
+                                                               BigDecimal budgetLimit) {
+        BigDecimal budget = budgetLimit != null ? budgetLimit : new BigDecimal("300");
+        List<WardrobeItem> userWardrobe = wardrobeItemMapper.selectList(
+                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+
+        boolean usedRealLlm = false;
+        String overallStyle = "日常氛围穿搭";
+        String notice;
+        List<RawDetectedPiece> pieces = new ArrayList<>();
+
+        AiConfigService.ResolvedAiCredentials creds = aiConfigService.resolveForUser(userId);
+        if (stored != null && creds.visionActive()) {
+            try {
+                String dataUri = storageService.toDataUri(stored.bytes(), stored.mimeType());
+                JsonNode json = llmClient.analyzeStreetInspiration(creds, dataUri, contextHint, budget.toPlainString());
+                overallStyle = json.path("overallStyle").asText("日常实拍穿搭");
+                pieces = parseStreetDetectedItems(json);
+                if (!pieces.isEmpty()) {
+                    usedRealLlm = true;
+                    notice = "已调用多模态模型 (" + creds.visionModel() + ") 识别同款单品并完成个人衣橱比对";
+                } else {
+                    pieces = inferPiecesFromTextHint(contextHint);
+                    notice = "模型未检出清晰单品边界，已结合图文关键词完成单品拆解与衣橱比对";
+                }
+            } catch (Exception e) {
+                log.warn("VLM breakdown failed for community image, falling back to text hints: {}", e.getMessage());
+                pieces = inferPiecesFromTextHint(contextHint);
+                notice = "视觉模型调用超时或受限，已根据标题与标签智能拆解同款并检索衣橱";
+            }
+        } else {
+            pieces = inferPiecesFromTextHint(contextHint);
+            notice = "已结合图片主题标签拆解推荐单品，点击各平台即可搜同款或平替（配置视觉模型 Key 后支持像素级识图）";
+        }
+
+        List<VisionDto.InspirationItemMatch> matches = buildInspirationMatches(userWardrobe, pieces, budget);
+        return VisionDto.InspirationAnalyzeVo.builder()
+                .overallStyle(overallStyle)
+                .inspirationImageUrl(stored != null ? stored.url() : null)
+                .items(matches)
+                .usedRealLlm(usedRealLlm)
+                .notice(notice)
+                .build();
+    }
+
+    /**
+     * Public helper for CommunityService to dynamically match a post's objective worn item against the viewer's wardrobe.
+     */
+    public MatchScoreResult matchWornItemToWardrobe(List<WardrobeItem> viewerWardrobe,
+                                                    String category,
+                                                    String name,
+                                                    String color,
+                                                    String svgType) {
+        if (viewerWardrobe == null || viewerWardrobe.isEmpty()) {
+            return null;
+        }
+        String normCat = wardrobeService.normalizeCategory(category != null ? category : "top");
+        String normSvg = (svgType != null && !svgType.isBlank())
+                ? svgType
+                : wardrobeService.inferSvgType(normCat, name != null ? name : "");
+        RawDetectedPiece piece = new RawDetectedPiece(
+                categoryToLabel(normCat),
+                name != null ? name : "单品",
+                normCat,
+                color != null ? color : "米白",
+                resolveColorHex(color),
+                normSvg,
+                Collections.emptyList(),
+                Objects.toString(name, ""),
+                50, 50, null
+        );
+        MatchResult res = findBestWardrobeMatch(viewerWardrobe, piece);
+        return res != null ? new MatchScoreResult(res.item.getId(), res.item.getName(), res.similarity) : null;
+    }
+
+    public record MatchScoreResult(Long itemId, String itemName, int similarity) {}
+
     public VisionDto.InspirationAnalyzeVo analyzeInspiration(Long userId, MultipartFile file, String presetId,
                                                              String userQuery, BigDecimal budgetLimit) {
         BigDecimal budget = budgetLimit != null ? budgetLimit : new BigDecimal("300");
@@ -773,28 +856,7 @@ public class VisionRecognitionService {
                 String dataUri = storageService.toDataUri(stored.bytes(), stored.mimeType());
                 JsonNode json = llmClient.analyzeStreetInspiration(creds, dataUri, userQuery, budget.toPlainString());
                 overallStyle = json.path("overallStyle").asText("个性化街拍穿搭");
-                JsonNode arr = json.path("detectedItems");
-                int idx = 0;
-                int[][] defaultCoords = {{26, 26}, {74, 24}, {30, 68}, {75, 74}, {50, 48}};
-                if (arr.isArray()) {
-                    for (JsonNode n : arr) {
-                        String cat = wardrobeService.normalizeCategory(n.path("category").asText("top"));
-                        String name = n.path("name").asText("拆解单品");
-                        String color = n.path("color").asText("燕麦");
-                        String hex = n.path("colorHex").asText(resolveColorHex(color));
-                        List<String> tags = new ArrayList<>();
-                        if (n.path("styleTags").isArray()) n.path("styleTags").forEach(t -> tags.add(t.asText()));
-                        int px = n.path("posX").asInt(defaultCoords[idx % defaultCoords.length][0]);
-                        int py = n.path("posY").asInt(defaultCoords[idx % defaultCoords.length][1]);
-                        pieces.add(new RawDetectedPiece(
-                                n.path("slotLabel").asText(categoryToLabel(cat)),
-                                name, cat, color, hex,
-                                wardrobeService.inferSvgType(cat, name),
-                                tags, n.path("keywords").asText(name + " " + color), px, py
-                        ));
-                        idx++;
-                    }
-                }
+                pieces = parseStreetDetectedItems(json);
                 usedRealLlm = true;
                 notice = "已调用服务端多模态模型 (" + creds.visionModel() + ") 完成街拍单品拆解与个人衣橱检索";
             } else {
@@ -808,12 +870,58 @@ public class VisionRecognitionService {
             notice = "已完成灵感拆解，仅检索当前登录用户的个人衣橱并按预算 ≤ ¥" + budget.stripTrailingZeros().toPlainString() + " 召回平替";
         }
 
+        List<VisionDto.InspirationItemMatch> matches = buildInspirationMatches(userWardrobe, pieces, budget);
+
+        return VisionDto.InspirationAnalyzeVo.builder()
+                .overallStyle(overallStyle)
+                .inspirationImageUrl(inspirationUrl)
+                .items(matches)
+                .usedRealLlm(usedRealLlm)
+                .notice(notice)
+                .build();
+    }
+
+    private List<RawDetectedPiece> parseStreetDetectedItems(JsonNode json) {
+        List<RawDetectedPiece> pieces = new ArrayList<>();
+        JsonNode arr = json.path("detectedItems");
+        int idx = 0;
+        int[][] defaultCoords = {{26, 26}, {74, 24}, {30, 68}, {75, 74}, {50, 48}};
+        if (arr.isArray()) {
+            for (JsonNode n : arr) {
+                String cat = wardrobeService.normalizeCategory(n.path("category").asText("top"));
+                String name = n.path("name").asText("拆解单品");
+                String color = n.path("color").asText("燕麦");
+                String hex = n.path("colorHex").asText(resolveColorHex(color));
+                List<String> tags = new ArrayList<>();
+                if (n.path("styleTags").isArray()) n.path("styleTags").forEach(t -> tags.add(t.asText()));
+                int px = n.path("posX").asInt(defaultCoords[idx % defaultCoords.length][0]);
+                int py = n.path("posY").asInt(defaultCoords[idx % defaultCoords.length][1]);
+                pieces.add(new RawDetectedPiece(
+                        n.path("slotLabel").asText(categoryToLabel(cat)),
+                        name, cat, color, hex,
+                        wardrobeService.inferSvgType(cat, name),
+                        tags, n.path("keywords").asText(name + " " + color), px, py,
+                        normalizeBoundingBox(n.path("bbox"))
+                ));
+                idx++;
+            }
+        }
+        return pieces;
+    }
+
+    private List<VisionDto.InspirationItemMatch> buildInspirationMatches(List<WardrobeItem> userWardrobe,
+                                                                       List<RawDetectedPiece> pieces,
+                                                                       BigDecimal budget) {
         List<VisionDto.InspirationItemMatch> matches = new ArrayList<>();
         for (RawDetectedPiece p : pieces) {
             MatchResult best = findBestWardrobeMatch(userWardrobe, p);
+            String cleanQuery = com.wardrobe.common.ExternalSearchLinkBuilder.buildCleanQuery(p.color, p.name, p.keywords);
             List<OutfitDto.ProductVo> products = best == null
-                    ? commerceMatchService.matchProducts(p.category, p.keywords, p.color, budget, 2)
+                    ? commerceMatchService.matchProductsStrict(p.category, p.keywords, p.color, budget, 2)
                     : Collections.emptyList();
+            List<com.wardrobe.common.ExternalSearchLinkBuilder.ExternalSearchLink> externalLinks =
+                    com.wardrobe.common.ExternalSearchLinkBuilder.buildLinks(cleanQuery, p.category, budget);
+            String matchSource = best != null ? "wardrobe" : (!products.isEmpty() ? "catalog" : "external_fallback");
             matches.add(VisionDto.InspirationItemMatch.builder()
                     .slotLabel(p.slotLabel)
                     .name(p.name)
@@ -823,21 +931,98 @@ public class VisionRecognitionService {
                     .svgType(p.svgType)
                     .styleTags(p.styleTags)
                     .keywords(p.keywords)
+                    .searchQuery(cleanQuery)
+                    .matchSource(matchSource)
+                    .bbox(p.bbox)
                     .posX(p.posX)
                     .posY(p.posY)
                     .matchedWardrobe(best != null ? wardrobeService.toVo(best.item) : null)
                     .similarity(best != null ? best.similarity : 0)
                     .products(products)
+                    .externalLinks(externalLinks)
                     .build());
         }
+        return matches;
+    }
 
-        return VisionDto.InspirationAnalyzeVo.builder()
-                .overallStyle(overallStyle)
-                .inspirationImageUrl(inspirationUrl)
-                .items(matches)
-                .usedRealLlm(usedRealLlm)
-                .notice(notice)
-                .build();
+    private List<RawDetectedPiece> inferPiecesFromTextHint(String contextHint) {
+        String text = Objects.toString(contextHint, "").toLowerCase(Locale.ROOT);
+        List<RawDetectedPiece> out = new ArrayList<>();
+
+        if (text.contains("西装") || text.contains("大衣") || text.contains("风衣") || text.contains("开衫") || text.contains("夹克")) {
+            String name = text.contains("大衣") ? "修身显瘦毛呢大衣"
+                    : text.contains("风衣") ? "气质翻领系带长风衣"
+                    : text.contains("开衫") ? "软糯修身针织开衫"
+                    : text.contains("夹克") ? "利落短款修身夹克"
+                    : "极简微廓形西装外套";
+            String color = text.contains("黑") ? "炭黑" : (text.contains("灰") ? "花灰" : "燕麦");
+            out.add(new RawDetectedPiece("外套", name, "outerwear", color, resolveColorHex(color),
+                    wardrobeService.inferSvgType("outerwear", name),
+                    List.of("氛围感", "日常百搭"), color + " " + name, 26, 26, null));
+        }
+
+        if (text.contains("连衣裙") || text.contains("吊带裙") || text.contains("包臀裙") || text.contains("碎花裙")) {
+            String name = text.contains("吊带") ? "纯欲修身吊带连衣裙"
+                    : text.contains("包臀") ? "纯欲修身显瘦包臀短裙"
+                    : "温柔氛围感收腰连衣裙";
+            String color = text.contains("粉") ? "柔粉" : (text.contains("黑") ? "炭黑" : "米白");
+            out.add(new RawDetectedPiece("连衣裙", name, "dress", color, resolveColorHex(color),
+                    "pleated_skirt", List.of("纯欲约会", "温柔显瘦"), color + " " + name, 50, 44, null));
+        } else {
+            String topName = text.contains("一字肩") ? "法式露锁骨一字肩针织上衣"
+                    : text.contains("蕾丝") ? "微透蕾丝花边修身上衣"
+                    : text.contains("衬衫") ? "垂感光泽缎面衬衫"
+                    : "修身显瘦针织打底衫";
+            String topColor = text.contains("红") ? "酒红" : (text.contains("黑") ? "炭黑" : "米白");
+            out.add(new RawDetectedPiece("上衣", topName, "top", topColor, resolveColorHex(topColor),
+                    "cardigan", List.of("显瘦修身", "氛围感"), topColor + " " + topName, 52, 28, null));
+
+            if (text.contains("百褶") || text.contains("短裙") || text.contains("半身裙") || text.contains("jk") || text.contains("裙")) {
+                String skName = text.contains("百褶") ? "高腰显腿长A字百褶短裙"
+                        : text.contains("开叉") ? "暗纹蕾丝高开叉半身裙"
+                        : "高腰A字显瘦短裙";
+                String skColor = text.contains("格纹") ? "燕麦" : "炭黑";
+                out.add(new RawDetectedPiece("下装", skName, "bottom", skColor, resolveColorHex(skColor),
+                        "pleated_skirt", List.of("甜酷百褶", "显腿长"), skColor + " " + skName, 50, 56, null));
+            } else if (text.contains("牛仔") || text.contains("阔腿") || text.contains("微喇") || text.contains("裤")) {
+                String ptName = text.contains("微喇") ? "高腰显腿直微喇长裤"
+                        : text.contains("阔腿") ? "高腰垂感直筒阔腿裤"
+                        : "高腰显瘦直筒牛仔裤";
+                String ptColor = text.contains("黑") ? "炭黑" : "牛仔蓝";
+                out.add(new RawDetectedPiece("下装", ptName, "bottom", ptColor, resolveColorHex(ptColor),
+                        text.contains("牛仔") ? "jeans" : "trousers",
+                        List.of("显腿长", "日常通勤"), ptColor + " " + ptName, 50, 58, null));
+            }
+        }
+
+        if (text.contains("黑丝") || text.contains("丝袜") || text.contains("过膝袜") || text.contains("渔网")) {
+            String sockName = text.contains("过膝") ? "防滑蕾丝边显瘦过膝袜"
+                    : text.contains("渔网") ? "细腻小格网纹透肤丝袜"
+                    : "超薄透肤哑光防勾黑丝袜";
+            out.add(new RawDetectedPiece("袜饰", sockName, "accessory", "炭黑", "#1C1C1E",
+                    "tote_bag", List.of("过膝袜显腿长", "黑丝穿搭"), "黑色 显瘦 " + sockName, 44, 72, null));
+        }
+
+        if (text.contains("高跟") || text.contains("细跟") || text.contains("猫跟") || text.contains("长靴") || text.contains("乐福") || text.contains("靴")) {
+            String shoeName = text.contains("长靴") ? "弹力贴腿瘦瘦过膝长靴"
+                    : text.contains("乐福") ? "复古亮面厚底乐福鞋"
+                    : text.contains("猫跟") ? "法式珍珠绊带低猫跟高跟鞋"
+                    : "漆皮尖头露跟细高跟鞋";
+            String shoeColor = text.contains("酒红") ? "酒红" : (text.contains("白") ? "米白" : "炭黑");
+            out.add(new RawDetectedPiece("鞋履", shoeName, "shoes", shoeColor, resolveColorHex(shoeColor),
+                    "loafers", List.of("显腿长", "约会穿搭"), shoeColor + " " + shoeName, 62, 84, null));
+        } else if (out.size() < 3) {
+            out.add(new RawDetectedPiece("鞋履", "极简尖头细跟高跟鞋", "shoes", "炭黑", "#1C1C1E",
+                    "loafers", List.of("百搭显高"), "黑色 尖头 高跟鞋", 62, 84, null));
+        }
+
+        if (text.contains("包") || text.contains("腋下") || text.contains("托特")) {
+            String bagName = text.contains("托特") ? "通勤大容量荔枝纹托特包" : "极简法式小众腋下肩背包";
+            out.add(new RawDetectedPiece("包袋", bagName, "bag", "炭黑", "#262628",
+                    "crossbody_bag", List.of("氛围感配件"), bagName, 76, 62, null));
+        }
+
+        return out.size() > 5 ? out.subList(0, 5) : out;
     }
 
     private MatchResult findBestWardrobeMatch(List<WardrobeItem> wardrobe, RawDetectedPiece piece) {
@@ -874,24 +1059,24 @@ public class VisionRecognitionService {
         if ("insp-2".equals(presetId)) {
             return List.of(
                     new RawDetectedPiece("外套", "复古美拉德翻毛麂皮夹克", "outerwear", "焦糖棕", "#8A5230", "suede_jacket",
-                            List.of("美拉德复古", "工装休闲"), "美拉德 麂皮 夹克 外套", 26, 26),
+                            List.of("美拉德复古", "工装休闲"), "美拉德 麂皮 夹克 外套", 26, 26, null),
                     new RawDetectedPiece("上衣", "法式藏蓝条纹海魂衫", "top", "牛仔蓝", "#3B5372", "striped_shirt",
-                            List.of("法式松弛", "Clean Fit"), "条纹 海魂衫 打底", 74, 24),
+                            List.of("法式松弛", "Clean Fit"), "条纹 海魂衫 打底", 74, 24, null),
                     new RawDetectedPiece("下装", "黑色高腰垂感阔腿裤", "bottom", "炭黑", "#262628", "trousers",
-                            List.of("极简通勤", "干练面试"), "黑色 垂感 阔腿裤", 30, 68),
+                            List.of("极简通勤", "干练面试"), "黑色 垂感 阔腿裤", 30, 68, null),
                     new RawDetectedPiece("鞋履", "米灰复古德训鞋", "shoes", "燕麦", "#DFD3C3", "sneakers",
-                            List.of("Clean Fit", "日常休闲"), "米灰 复古 德训鞋", 75, 74)
+                            List.of("Clean Fit", "日常休闲"), "米灰 复古 德训鞋", 75, 74, null)
             );
         }
         return List.of(
                 new RawDetectedPiece("外套", "米色双排扣短款风衣", "outerwear", "燕麦", "#DFD3C3", "trench",
-                        List.of("极简通勤", "英伦风"), "米色 双排扣 短款 风衣", 26, 26),
+                        List.of("极简通勤", "英伦风"), "米色 双排扣 短款 风衣", 26, 26, null),
                 new RawDetectedPiece("上衣", "纯白宽松圆领内搭T", "top", "纯白", "#FFFFFF", "tshirt",
-                        List.of("Clean Fit", "百搭"), "白色 基础 T恤", 74, 24),
+                        List.of("Clean Fit", "百搭"), "白色 基础 T恤", 74, 24, null),
                 new RawDetectedPiece("下装", "高腰深蓝直筒牛仔裤", "bottom", "牛仔蓝", "#3B5372", "jeans",
-                        List.of("Clean Fit", "日常休闲"), "深蓝 直筒 牛仔裤", 30, 68),
+                        List.of("Clean Fit", "日常休闲"), "深蓝 直筒 牛仔裤", 30, 68, null),
                 new RawDetectedPiece("鞋履", "复古焦糖棕乐福鞋", "shoes", "焦糖棕", "#8A5230", "loafers",
-                        List.of("极简通勤", "美拉德复古"), "焦糖棕 皮质 乐福鞋", 75, 74)
+                        List.of("极简通勤", "美拉德复古"), "焦糖棕 皮质 乐福鞋", 75, 74, null)
         );
     }
 
@@ -954,7 +1139,8 @@ public class VisionRecognitionService {
     }
 
     private record RawDetectedPiece(String slotLabel, String name, String category, String color, String colorHex,
-                                    String svgType, List<String> styleTags, String keywords, int posX, int posY) {}
+                                    String svgType, List<String> styleTags, String keywords, int posX, int posY,
+                                    VisionDto.BoundingBox bbox) {}
 
     private record MatchResult(WardrobeItem item, int similarity) {}
 }

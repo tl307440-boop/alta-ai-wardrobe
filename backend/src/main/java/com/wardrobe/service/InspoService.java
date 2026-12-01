@@ -17,9 +17,9 @@ import java.util.*;
 import java.util.stream.Collectors;
 
 /**
- * China-localized Alta Editorial Inspiration Hub ("灵感发现").
- * Powered by locally cached Alta Daily public transparent studio model cutouts (/alta/looks/*)
- * and exact outfit-matched segmented garment/jewelry cutouts (/alta/pieces/*),
+ * China-localized Daily & National Brand Inspiration Hub ("灵感发现").
+ * Powered by local Chinese everyday OOTD assets (/community/*)
+ * and segmented garment/jewelry cutouts (/alta/pieces/*),
  * paired with China e-commerce (Taobao & JD) direct search/purchase links.
  */
 @Service
@@ -33,100 +33,100 @@ public class InspoService {
     private static final List<InspoDto.BannerVo> BANNERS = List.of(
             InspoDto.BannerVo.builder()
                     .id("bn-1")
-                    .eyebrow("智搭独家企划 · SHANGHAI EDIT")
-                    .title("都市静奢通勤")
-                    .subtitle("奶油廓形西装 × 垂感阔腿裤 · 一键探索淘宝与京东同款")
-                    .ctaLabel("点击探索")
+                    .eyebrow("每周实穿企划 · DAILY EDIT")
+                    .title("国民品牌高性价比穿搭")
+                    .subtitle("优衣库 / UR / 太平鸟实穿公式 · 一键探索淘宝与京东同款")
+                    .ctaLabel("去逛同款")
                     .brandFilter("极简通勤")
                     .bgStyle("linear-gradient(125deg, #F5F5F5 0%, #EAEAEA 100%)")
                     .textTone("dark")
-                    .imageUrl("/alta/looks/w2.webp")
+                    .imageUrl("/community/look-01.jpg")
                     .build(),
             InspoDto.BannerVo.builder()
                     .id("bn-2")
-                    .eyebrow("设计师配饰企划 · GOLD HOOPS")
-                    .title("金属耳饰与包袋点睛")
-                    .subtitle("雕塑感金饰 / 荔枝纹托特 / 麂皮新月包 · 高质感穿搭平替严选")
-                    .ctaLabel("去逛同款")
-                    .brandFilter("配饰")
+                    .eyebrow("甜酷约会 · SKIRT & HEELS")
+                    .title("裙装 × 过膝袜与细跟")
+                    .subtitle("小个子显高百褶 / 蕾丝过膝袜 / 珍珠猫跟鞋 · 淘宝京东直搜")
+                    .ctaLabel("浏览专题")
+                    .brandFilter("约会")
                     .bgStyle("linear-gradient(125deg, #F7F5F2 0%, #ECE6DF 100%)")
                     .textTone("dark")
-                    .imageUrl("/alta/pieces/gold-hoop-earrings.webp")
+                    .imageUrl("/community/look-07.jpg")
                     .build()
     );
 
     private static final List<InspoDto.BrandCollectionVo> BRANDS = List.of(
             InspoDto.BrandCollectionVo.builder()
-                    .id("br-icicle")
-                    .name("ICICLE")
-                    .cnName("之禾")
-                    .origin("上海 · 东方静奢")
-                    .tagline("天然羊绒与奶油极简廓形，定义都市高级静奢通勤")
-                    .priceBand("¥1,200 - ¥5,800")
-                    .taobaoFlagshipUrl(taobaoUrl("ICICLE 之禾 官方旗舰店 大衣 西装"))
-                    .jdFlagshipUrl(jdUrl("ICICLE 之禾 女装"))
-                    .lookIds(List.of("look-w2", "look-w3", "look-w8"))
-                    .coverImageUrl("/alta/looks/w2.webp")
-                    .build(),
-            InspoDto.BrandCollectionVo.builder()
-                    .id("br-jnby")
-                    .name("JNBY")
-                    .cnName("江南布衣")
-                    .origin("杭州 · 独立设计")
-                    .tagline("松弛针织叠穿与解构剪裁，高辨识度都市文艺日常")
-                    .priceBand("¥490 - ¥2,200")
-                    .taobaoFlagshipUrl(taobaoUrl("JNBY 江南布衣 官方旗舰店"))
-                    .jdFlagshipUrl(jdUrl("JNBY 江南布衣"))
-                    .lookIds(List.of("look-w1", "look-w4", "look-m1"))
-                    .coverImageUrl("/alta/looks/w4.webp")
-                    .build(),
-            InspoDto.BrandCollectionVo.builder()
-                    .id("br-songmont")
-                    .name("Songmont")
-                    .cnName("山下有松")
-                    .origin("北京 · 东方包袋美学")
-                    .tagline("植鞣头层牛皮与新月腋下包型，点亮极简通勤造型")
-                    .priceBand("¥1,180 - ¥2,980")
-                    .taobaoFlagshipUrl(taobaoUrl("Songmont 山下有松 官方旗舰店"))
-                    .jdFlagshipUrl(jdUrl("Songmont 山下有松 包"))
-                    .lookIds(List.of("look-w7", "look-w8", "look-w9"))
-                    .coverImageUrl("/alta/pieces/taupe-crescent-bag.webp")
-                    .build(),
-            InspoDto.BrandCollectionVo.builder()
-                    .id("br-hefang")
-                    .name("HEFANG")
-                    .cnName("何方珠宝")
-                    .origin("深圳 · 轻奢设计师配饰")
-                    .tagline("几何金属圆环耳饰与叠戴手镯，点亮领口与耳畔光泽")
-                    .priceBand("¥260 - ¥1,380")
-                    .taobaoFlagshipUrl(taobaoUrl("HEFANG 何方珠宝 官方旗舰店 耳环"))
-                    .jdFlagshipUrl(jdUrl("HEFANG 何方珠宝 耳饰"))
-                    .lookIds(List.of("look-w1", "look-w5", "look-w7"))
-                    .coverImageUrl("/alta/pieces/gold-knot-earrings.webp")
+                    .id("br-uniqlo")
+                    .name("UNIQLO")
+                    .cnName("优衣库")
+                    .origin("国民基础 · 高性价比")
+                    .tagline("神裤牛仔、纯棉白T与软糯针织衫，普通人衣橱最耐穿的百搭底座")
+                    .priceBand("¥79 - ¥599")
+                    .taobaoFlagshipUrl(taobaoUrl("优衣库 官方旗舰店"))
+                    .jdFlagshipUrl(jdUrl("优衣库 UNIQLO"))
+                    .lookIds(List.of("look-w1", "look-w6", "look-m4"))
+                    .coverImageUrl("/community/look-18.jpg")
                     .build(),
             InspoDto.BrandCollectionVo.builder()
                     .id("br-ur")
                     .name("URBAN REVIVO")
                     .cnName("UR · 都市快尚")
-                    .origin("广州 · 摩登通勤")
-                    .tagline("利落廓形西装与百搭裙装，年轻职场高性价比首选")
-                    .priceBand("¥159 - ¥699")
+                    .origin("广州 · 年轻时髦")
+                    .tagline("一字领针织、廓形小西装与约会半裙，百元穿出显贵松弛感")
+                    .priceBand("¥129 - ¥599")
                     .taobaoFlagshipUrl(taobaoUrl("URBAN REVIVO 官方旗舰店"))
                     .jdFlagshipUrl(jdUrl("URBAN REVIVO 女装"))
-                    .lookIds(List.of("look-w5", "look-w10", "look-w11"))
-                    .coverImageUrl("/alta/looks/w10.webp")
+                    .lookIds(List.of("look-w2", "look-w5", "look-w10"))
+                    .coverImageUrl("/community/look-01.jpg")
                     .build(),
             InspoDto.BrandCollectionVo.builder()
-                    .id("br-cos")
-                    .name("COS")
-                    .cnName("建筑感极简男装")
-                    .origin("都会 Clean Fit · 男装")
-                    .tagline("精纺双排扣大衣与极简垂感西裤，打造干净松弛气场")
-                    .priceBand("¥390 - ¥1,900")
-                    .taobaoFlagshipUrl(taobaoUrl("COS 官方旗舰店 男装 大衣"))
-                    .jdFlagshipUrl(jdUrl("COS 极简 男士 西装 大衣"))
+                    .id("br-muji")
+                    .name("MUJI")
+                    .cnName("无印良品")
+                    .origin("棉麻舒适 · 极简日常")
+                    .tagline("水洗牛津纺衬衫、垂感醋酸长裙与素色开衫，早八通勤零负担")
+                    .priceBand("¥98 - ¥498")
+                    .taobaoFlagshipUrl(taobaoUrl("MUJI 无印良品 官方旗舰店"))
+                    .jdFlagshipUrl(jdUrl("MUJI 无印良品 女装"))
+                    .lookIds(List.of("look-w4", "look-w9", "look-w11"))
+                    .coverImageUrl("/community/look-04.jpg")
+                    .build(),
+            InspoDto.BrandCollectionVo.builder()
+                    .id("br-hotwind")
+                    .name("hotwind")
+                    .cnName("热风")
+                    .origin("平价鞋包 · 学生上班族")
+                    .tagline("珍珠猫跟高跟鞋、厚底乐福鞋与复古马鞍包，百元出头好穿不磨脚")
+                    .priceBand("¥79 - ¥399")
+                    .taobaoFlagshipUrl(taobaoUrl("hotwind 热风 官方旗舰店"))
+                    .jdFlagshipUrl(jdUrl("热风 女鞋 包包"))
+                    .lookIds(List.of("look-w5", "look-w7", "look-w12"))
+                    .coverImageUrl("/community/look-07.jpg")
+                    .build(),
+            InspoDto.BrandCollectionVo.builder()
+                    .id("br-peacebird")
+                    .name("PEACEBIRD")
+                    .cnName("太平鸟")
+                    .origin("杭州 · 甜酷少女风")
+                    .tagline("法式露肩连衣裙、百褶格纹短裙与显瘦羊毛大衣，甜美减龄出片神器")
+                    .priceBand("¥159 - ¥699")
+                    .taobaoFlagshipUrl(taobaoUrl("太平鸟 官方旗舰店 女装"))
+                    .jdFlagshipUrl(jdUrl("太平鸟 女装"))
+                    .lookIds(List.of("look-w1", "look-w3", "look-w8"))
+                    .coverImageUrl("/community/look-02.jpg")
+                    .build(),
+            InspoDto.BrandCollectionVo.builder()
+                    .id("br-semir-hla")
+                    .name("SEMIR · HLA")
+                    .cnName("森马 / 海澜之家")
+                    .origin("国民男装 · Clean Fit")
+                    .tagline("重磅纯棉卫衣、垂感西裤与简约夹克，百元搞定干净清爽日常")
+                    .priceBand("¥89 - ¥459")
+                    .taobaoFlagshipUrl(taobaoUrl("海澜之家 森马 官方旗舰店 男装"))
+                    .jdFlagshipUrl(jdUrl("海澜之家 男装"))
                     .lookIds(List.of("look-m1", "look-m2", "look-m3"))
-                    .coverImageUrl("/alta/looks/m2.webp")
+                    .coverImageUrl("/community/look-m1.jpg")
                     .build()
     );
 
@@ -467,7 +467,7 @@ public class InspoService {
                 .id("look-w1").creatorName("苏菲").creatorHandle("@sophie_sh").city("上海 · 安福路")
                 .gender("womens").title("深棕圆领毛衣叠穿白衬衫 · 学院长靴").styleTag("学院风").seasonTag("秋冬")
                 .viewsText("14.2w").viewsCount(142000).rank(1).likesCount(1284).commentsCount(68).restylesCount(412)
-                .modelImageUrl("/alta/looks/w1.webp")
+                .modelImageUrl("/community/look-06.jpg")
                 .fallbackSvgType("cardigan").styleTags(List.of("学院风", "美拉德复古", "极简通勤"))
                 .pieces(List.of(
                         piece("w1-p1", "ZARA", "美拉德深棕圆领羊毛针织衫", "top", "上衣", "焦糖棕", "#8A5230", "299", "/alta/pieces/brown-knit-sweater.webp", "knit_vest", topSimilars()),
@@ -484,7 +484,7 @@ public class InspoService {
                 .id("look-w2").creatorName("温宁").creatorHandle("@wenning_bj").city("北京 · 三里屯")
                 .gender("womens").title("奶油单排扣西装 × 顺色阔腿裤 · 老钱静奢").styleTag("极简通勤").seasonTag("春秋")
                 .viewsText("11.6w").viewsCount(116000).rank(2).likesCount(986).commentsCount(47).restylesCount(356)
-                .modelImageUrl("/alta/looks/w2.webp")
+                .modelImageUrl("/community/look-04.jpg")
                 .fallbackSvgType("blazer").styleTags(List.of("极简通勤", "Clean Fit", "干练面试"))
                 .pieces(List.of(
                         piece("w2-p1", "ICICLE / Nanushka", "奶油白微廓形单排扣西装外套", "outerwear", "外套", "米白", "#F3EDE2", "899", "/alta/pieces/cream-blazer.webp", "blazer", outerwearSimilars()),
@@ -500,7 +500,7 @@ public class InspoService {
                 .id("look-w3").creatorName("沈清梨").creatorHandle("@qingli_hz").city("杭州 · 天目里")
                 .gender("womens").title("驼色长款羊毛大衣 × 羊绒高领 · 大女主").styleTag("美拉德复古").seasonTag("秋冬")
                 .viewsText("10.8w").viewsCount(108000).rank(3).likesCount(874).commentsCount(52).restylesCount(298)
-                .modelImageUrl("/alta/looks/w3.webp")
+                .modelImageUrl("/community/look-13.jpg")
                 .fallbackSvgType("trench").styleTags(List.of("极简通勤", "美拉德复古", "大女主"))
                 .pieces(List.of(
                         piece("w3-p1", "ICICLE 之禾风", "经典驼色双面呢长款羊毛大衣", "outerwear", "外套", "卡其", "#C7B299", "1290", "/alta/pieces/camel-coat.webp", "trench", outerwearSimilars()),
@@ -515,7 +515,7 @@ public class InspoService {
                 .id("look-w4").creatorName("林知夏").creatorHandle("@zhixia_cd").city("成都 · 太古里")
                 .gender("womens").title("米白绞花毛衣 × 橄榄绿缎面长裙 · 温柔呼吸感").styleTag("温柔韩系").seasonTag("春秋")
                 .viewsText("9.4w").viewsCount(94000).rank(4).likesCount(792).commentsCount(38).restylesCount(265)
-                .modelImageUrl("/alta/looks/w4.webp")
+                .modelImageUrl("/community/look-03.jpg")
                 .fallbackSvgType("cardigan").styleTags(List.of("温柔韩系", "约会", "法式松弛"))
                 .pieces(List.of(
                         piece("w4-p1", "JNBY 江南布衣", "奶油米白立体绞花宽松毛衣", "top", "上衣", "米白", "#F3EDE2", "429", "/alta/pieces/cream-cable-sweater.webp", "cardigan", topSimilars()),
@@ -531,7 +531,7 @@ public class InspoService {
                 .id("look-w5").creatorName("周书意").creatorHandle("@shuyi_wh").city("武汉 · 黎黄陂路")
                 .gender("womens").title("纯白V领针织 × 焦糖郁金香短裙 · 甜酷千金").styleTag("法式松弛").seasonTag("春秋")
                 .viewsText("8.6w").viewsCount(86000).rank(5).likesCount(735).commentsCount(33).restylesCount(241)
-                .modelImageUrl("/alta/looks/w5.webp")
+                .modelImageUrl("/community/look-09.jpg")
                 .fallbackSvgType("cardigan").styleTags(List.of("温柔韩系", "约会", "Clean Fit"))
                 .pieces(List.of(
                         piece("w5-p1", "URBAN REVIVO", "纯净奶白宽松V领软糯针织衫", "top", "上衣", "纯白", "#FFFFFF", "239", "/alta/pieces/white-vneck-sweater.webp", "cardigan", topSimilars()),
@@ -547,7 +547,7 @@ public class InspoService {
                 .id("look-w6").creatorName("陈星若").creatorHandle("@xingruo_sz").city("深圳 · 万象天地")
                 .gender("womens").title("白衬衫 × 藏青阔腿裤 × 丝巾点睛 · 智感通勤").styleTag("极简通勤").seasonTag("春夏秋")
                 .viewsText("7.9w").viewsCount(79000).rank(6).likesCount(680).commentsCount(29).restylesCount(218)
-                .modelImageUrl("/alta/looks/w6.webp")
+                .modelImageUrl("/community/look-01.jpg")
                 .fallbackSvgType("striped_shirt").styleTags(List.of("极简通勤", "法式松弛", "干练面试"))
                 .pieces(List.of(
                         piece("w6-p1", "Theory 风格", "挺括纯白廓形长袖通勤衬衫", "top", "上衣", "纯白", "#FFFFFF", "259", "/alta/pieces/white-shirt.webp", "tshirt", topSimilars()),
@@ -562,7 +562,7 @@ public class InspoService {
                 .id("look-w7").creatorName("许清欢").creatorHandle("@qinghuan_sh").city("上海 · 武康路")
                 .gender("womens").title("燕麦针织连衣裙 × 披肩叠搭 · 画廊千金感").styleTag("温柔韩系").seasonTag("春秋")
                 .viewsText("7.5w").viewsCount(75000).rank(7).likesCount(645).commentsCount(31).restylesCount(196)
-                .modelImageUrl("/alta/looks/w7.webp")
+                .modelImageUrl("/community/look-02.jpg")
                 .fallbackSvgType("cardigan").styleTags(List.of("温柔韩系", "极简通勤", "约会"))
                 .pieces(List.of(
                         piece("w7-p1", "COS 风格", "浅燕麦修身坑条针织连衣短裙", "top", "连衣裙", "燕麦", "#DFD3C3", "359", "/alta/pieces/beige-knit-dress.webp", "cardigan", topSimilars()),
@@ -578,7 +578,7 @@ public class InspoService {
                 .id("look-w8").creatorName("顾清音").creatorHandle("@qingyin_nj").city("南京 · 颐和路")
                 .gender("womens").title("燕麦系带羊毛大衣 × 同色百褶裙 · 温柔秋日").styleTag("美拉德复古").seasonTag("秋冬")
                 .viewsText("7.1w").viewsCount(71000).rank(8).likesCount(612).commentsCount(27).restylesCount(184)
-                .modelImageUrl("/alta/looks/w8.webp")
+                .modelImageUrl("/community/look-14.jpg")
                 .fallbackSvgType("trench").styleTags(List.of("温柔韩系", "美拉德复古", "极简通勤"))
                 .pieces(List.of(
                         piece("w8-p1", "ANEWSTA / 之禾风", "燕麦米色系带收腰长款羊毛大衣", "outerwear", "外套", "燕麦", "#DFD3C3", "899", "/alta/pieces/beige-belted-coat.webp", "trench", outerwearSimilars()),
@@ -594,7 +594,7 @@ public class InspoService {
                 .id("look-w9").creatorName("唐语嫣").creatorHandle("@yuyan_gz").city("广州 · 东山口")
                 .gender("womens").title("麻花毛衣叠穿白衬衫 × 黑色长裙 · 知识分子风").styleTag("知识分子风").seasonTag("秋冬")
                 .viewsText("6.8w").viewsCount(68000).rank(9).likesCount(578).commentsCount(25).restylesCount(172)
-                .modelImageUrl("/alta/looks/w9.webp")
+                .modelImageUrl("/community/look-07.jpg")
                 .fallbackSvgType("cardigan").styleTags(List.of("极简通勤", "学院风", "Clean Fit"))
                 .pieces(List.of(
                         piece("w9-p1", "Polo Ralph Lauren", "奶油白绞花羊毛羊绒圆领毛衣", "top", "毛衣", "米白", "#F3EDE2", "499", "/alta/pieces/cream-polo-knit.webp", "cardigan", topSimilars()),
@@ -610,7 +610,7 @@ public class InspoService {
                 .id("look-w10").creatorName("宋清欢").creatorHandle("@song_sh").city("上海 · 静安嘉里")
                 .gender("womens").title("纯黑廓形长西装 × 焦糖半裙 · 冷感摩登").styleTag("干练面试").seasonTag("春秋")
                 .viewsText("6.4w").viewsCount(64000).rank(10).likesCount(534).commentsCount(22).restylesCount(158)
-                .modelImageUrl("/alta/looks/w10.webp")
+                .modelImageUrl("/community/look-05.jpg")
                 .fallbackSvgType("blazer").styleTags(List.of("干练面试", "极简通勤"))
                 .pieces(List.of(
                         piece("w10-p1", "Tory Burch 风格", "纯黑精纺垂感长款收腰西装外套", "outerwear", "外套", "炭黑", "#1E1E1E", "599", "/alta/pieces/black-blazer.webp", "blazer", outerwearSimilars()),
@@ -625,7 +625,7 @@ public class InspoService {
                 .id("look-w11").creatorName("程嘉").creatorHandle("@chengjia_bj").city("北京 · 国贸")
                 .gender("womens").title("深棕长款大衣 × 白衬衫 × 皮质半裙 · 都会精英").styleTag("极简通勤").seasonTag("秋冬")
                 .viewsText("6.0w").viewsCount(60000).rank(11).likesCount(489).commentsCount(19).restylesCount(145)
-                .modelImageUrl("/alta/looks/w11.webp")
+                .modelImageUrl("/community/look-10.jpg")
                 .fallbackSvgType("trench").styleTags(List.of("极简通勤", "美拉德复古", "干练面试"))
                 .pieces(List.of(
                         piece("w11-p1", "摩卡羊毛呢", "深棕色直筒过膝双面呢大衣", "outerwear", "外套", "焦糖棕", "#8A5230", "980", "/alta/pieces/brown-wool-coat.webp", "trench", outerwearSimilars()),
@@ -641,7 +641,7 @@ public class InspoService {
                 .id("look-w12").creatorName("陆然").creatorHandle("@luran_xm").city("厦门 · 沙坡尾")
                 .gender("womens").title("摩卡印花短T × 竖条纹阔腿裤 · 松弛周末").styleTag("Clean Fit").seasonTag("春夏秋")
                 .viewsText("5.6w").viewsCount(56000).rank(12).likesCount(442).commentsCount(17).restylesCount(132)
-                .modelImageUrl("/alta/looks/w12.webp")
+                .modelImageUrl("/community/look-18.jpg")
                 .fallbackSvgType("tshirt").styleTags(List.of("Clean Fit", "日常休闲"))
                 .pieces(List.of(
                         piece("w12-p1", "复古美式短T", "咖色复古印花重磅纯棉短袖T恤", "top", "上衣", "焦糖棕", "#8A5230", "149", "/alta/pieces/brown-graphic-tee.webp", "tshirt", topSimilars()),
@@ -656,7 +656,7 @@ public class InspoService {
                 .id("look-m1").creatorName("周予安").creatorHandle("@yuan_sh").city("上海 · 巨鹿路")
                 .gender("mens").title("卡其双排扣羊毛大衣 × 绞花毛衣 · 雅痞绅装").styleTag("美拉德复古").seasonTag("秋冬")
                 .viewsText("11.9w").viewsCount(119000).rank(1).likesCount(940).commentsCount(44).restylesCount(274)
-                .modelImageUrl("/alta/looks/m1.webp")
+                .modelImageUrl("/community/look-m1.jpg")
                 .fallbackSvgType("trench").styleTags(List.of("美拉德复古", "极简通勤", "Clean Fit"))
                 .pieces(List.of(
                         piece("m1-p1", "Reiss 风格", "卡其棕双排扣硬挺长款羊毛大衣", "outerwear", "外套", "卡其", "#8A5230", "990", "/alta/pieces/khaki-double-coat.webp", "trench", outerwearSimilars()),
@@ -672,7 +672,7 @@ public class InspoService {
                 .id("look-m2").creatorName("陆景行").creatorHandle("@jingxing_bj").city("北京 · 国贸")
                 .gender("mens").title("纯黑双排扣西装 × 条纹阔腿西裤 · 建筑感极简").styleTag("极简通勤").seasonTag("四季")
                 .viewsText("10.2w").viewsCount(102000).rank(2).likesCount(812).commentsCount(39).restylesCount(231)
-                .modelImageUrl("/alta/looks/m2.webp")
+                .modelImageUrl("/community/look-m1.jpg")
                 .fallbackSvgType("blazer").styleTags(List.of("极简通勤", "干练面试"))
                 .pieces(List.of(
                         piece("m2-p1", "COS 男装", "纯黑精纺羊毛双排扣廓形西装", "outerwear", "外套", "炭黑", "#1E1E1E", "1190", "/alta/pieces/mens-black-blazer.webp", "blazer", outerwearSimilars()),
@@ -687,7 +687,7 @@ public class InspoService {
                 .id("look-m3").creatorName("林澈").creatorHandle("@linche_hz").city("杭州 · 湖滨")
                 .gender("mens").title("黑色长大衣 × 深灰圆领毛衣 × 小白鞋 · 韩系松弛").styleTag("Clean Fit").seasonTag("秋冬")
                 .viewsText("8.7w").viewsCount(87000).rank(3).likesCount(695).commentsCount(28).restylesCount(198)
-                .modelImageUrl("/alta/looks/m3.webp")
+                .modelImageUrl("/community/look-m1.jpg")
                 .fallbackSvgType("trench").styleTags(List.of("Clean Fit", "日常休闲", "极简通勤"))
                 .pieces(List.of(
                         piece("m3-p1", "ZARA 男装", "纯黑双排扣过膝廓形羊毛大衣", "outerwear", "外套", "炭黑", "#1E1E1E", "899", "/alta/pieces/mens-black-coat.webp", "trench", outerwearSimilars()),
@@ -703,7 +703,7 @@ public class InspoService {
                 .id("look-m4").creatorName("沈砚").creatorHandle("@shenyan_cd").city("成都 · 东郊记忆")
                 .gender("mens").title("水洗蓝衬衫 × 橄榄工装裤 × 托特包 · 日系盐系").styleTag("Clean Fit").seasonTag("春秋")
                 .viewsText("7.5w").viewsCount(75000).rank(4).likesCount(560).commentsCount(21).restylesCount(160)
-                .modelImageUrl("/alta/looks/m4.webp")
+                .modelImageUrl("/community/look-m1.jpg")
                 .fallbackSvgType("striped_shirt").styleTags(List.of("Clean Fit", "日常休闲"))
                 .pieces(List.of(
                         piece("m4-p1", "A&F 风格", "浅水洗牛津纺宽松长袖休闲衬衫", "top", "上衣", "牛仔蓝", "#6B8CAE", "239", "/alta/pieces/blue-chambray-shirt.webp", "striped_shirt", topSimilars()),
@@ -718,7 +718,7 @@ public class InspoService {
                 .id("look-m5").creatorName("顾深").creatorHandle("@gushen_sh").city("上海 · 西岸美术馆")
                 .gender("mens").title("棕色飞行员皮衣叠穿白卫衣 × 阔腿丹宁 · 街头混搭").styleTag("美拉德复古").seasonTag("春秋")
                 .viewsText("6.9w").viewsCount(69000).rank(5).likesCount(498).commentsCount(19).restylesCount(142)
-                .modelImageUrl("/alta/looks/m5.webp")
+                .modelImageUrl("/community/look-m1.jpg")
                 .fallbackSvgType("suede_jacket").styleTags(List.of("美拉德复古", "Clean Fit", "日常休闲"))
                 .pieces(List.of(
                         piece("m5-p1", "复古机车夹克", "深棕色哑光皮质宽松飞行员夹克", "outerwear", "外套", "焦糖棕", "#8A5230", "399", "/alta/pieces/brown-bomber-jacket.webp", "suede_jacket", outerwearSimilars()),
@@ -733,7 +733,7 @@ public class InspoService {
                 .id("look-m6").creatorName("季明").creatorHandle("@jiming_sz").city("深圳 · 后海")
                 .gender("mens").title("浅驼半拉链毛衣 × 藏青西裤 · 轻熟老钱风").styleTag("极简通勤").seasonTag("春秋")
                 .viewsText("6.1w").viewsCount(61000).rank(6).likesCount(420).commentsCount(16).restylesCount(118)
-                .modelImageUrl("/alta/looks/m6.webp")
+                .modelImageUrl("/community/look-m1.jpg")
                 .fallbackSvgType("cardigan").styleTags(List.of("极简通勤", "干练面试", "学院风"))
                 .pieces(List.of(
                         piece("m6-p1", "Polo Ralph Lauren", "浅驼色精纺羊毛半拉链立领针织衫", "top", "上衣", "卡其", "#C7B299", "499", "/alta/pieces/tan-quarter-zip.webp", "cardigan", topSimilars()),

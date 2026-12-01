@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { inspoApi } from '@/api/modules';
+import { communityApi, inspoApi } from '@/api/modules';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
-import type { CollageNode, InspoLook, InspoLookPiece, OutfitPlanVo, PlanSlot } from '@/types';
+import type { CollageNode, CommunityPostSummary, InspoLook, InspoLookPiece, OutfitPlanVo, PlanSlot } from '@/types';
 import AppIcon from '@/components/AppIcon.vue';
 import AltaProgressBar from '@/components/AltaProgressBar.vue';
+import CommunityPostModal from '@/components/CommunityPostModal.vue';
 import GarmentVisual from '@/components/GarmentVisual.vue';
 import InspoLookModal from '@/components/InspoLookModal.vue';
 import InspoPieceModal from '@/components/InspoPieceModal.vue';
@@ -17,8 +18,22 @@ const wardrobeStore = useWardrobeStore();
 const lookbookStore = useLookbookStore();
 const toast = useToastStore();
 
+const realFeedPool = ref<CommunityPostSummary[]>([]);
+const realFeedOffset = ref(0);
+const realFeedPosts = computed(() => {
+  const pool = realFeedPool.value;
+  if (pool.length <= 6) return pool;
+  const res: CommunityPostSummary[] = [];
+  for (let i = 0; i < 6; i++) {
+    res.push(pool[(realFeedOffset.value + i) % pool.length]);
+  }
+  return res;
+});
+const activePostId = ref<number | null>(null);
+const activePostAutoCutout = ref(false);
 const trendingLooks = ref<InspoLook[]>([]);
 const activeLook = ref<InspoLook | null>(null);
+const activeLookAutoCutout = ref(false);
 const activePiece = ref<InspoLookPiece | null>(null);
 const heroView = ref<'tryon' | 'collage'>('tryon');
 const wearingToday = ref(false);
@@ -27,12 +42,51 @@ const submittingTryOn = ref(false);
 
 onMounted(async () => {
   try {
+    const comm = await communityApi.posts({ sourceType: 'real', limit: 24 });
+    if (!comm.usingSeedFallback && comm.posts?.length) {
+      realFeedPool.value = comm.posts;
+      return;
+    }
+  } catch {
+    // Fallback to inspoApi below
+  }
+  try {
     const res = await inspoApi.feed({ tab: 'top', gender: 'womens' });
     trendingLooks.value = (res.looks || []).slice(0, 6);
   } catch {
     trendingLooks.value = [];
   }
 });
+
+function cycleRealFeed() {
+  if (realFeedPool.value.length <= 6) return;
+  realFeedOffset.value = (realFeedOffset.value + 6) % realFeedPool.value.length;
+}
+
+function openPostDetail(postId: number, autoCutout = false) {
+  activePostAutoCutout.value = autoCutout;
+  activePostId.value = postId;
+}
+
+function openInspoLook(look: InspoLook, autoCutout = false) {
+  activeLookAutoCutout.value = autoCutout;
+  activeLook.value = look;
+}
+
+function syncPostLike(payload: { postId: number; liked: boolean; likesCount: number }) {
+  const target = realFeedPool.value.find((p) => p.id === payload.postId);
+  if (target) {
+    target.liked = payload.liked;
+    target.likesCount = payload.likesCount;
+  }
+}
+
+function handlePostDeleted(postId: number) {
+  realFeedPool.value = realFeedPool.value.filter((p) => p.id !== postId);
+  if (realFeedOffset.value >= realFeedPool.value.length) {
+    realFeedOffset.value = 0;
+  }
+}
 
 const plan = computed(() => lookbookStore.currentPlan);
 const heroSlots = computed(() => (plan.value?.slots || []).slice(0, 5));
@@ -553,34 +607,92 @@ async function handleToggleInspoLike(lookId: string) {
       </div>
     </div>
 
-    <!-- Outfit Inspiration: Single Row on Mobile (Horizontal Peek Scroll) & 6-Col Row on Desktop -->
-    <div v-if="trendingLooks.length > 0" class="space-y-4">
+    <!-- Outfit Inspiration: Real Synced Photos First, Fallback to Top Looks -->
+    <div v-if="realFeedPosts.length > 0 || trendingLooks.length > 0" class="space-y-4">
       <div class="flex items-center justify-between gap-3">
         <h3 class="text-[16px] font-semibold tracking-tight text-black">穿搭灵感</h3>
-        <button
-          @click="router.push('/inspo')"
-          class="text-[12.5px] text-[#666666] hover:text-black transition shrink-0"
-        >
-          查看全部 →
-        </button>
+        <div class="flex items-center gap-3 shrink-0">
+          <button
+            v-if="realFeedPool.length > 6"
+            type="button"
+            @click="cycleRealFeed"
+            class="inline-flex items-center gap-1 text-[12px] text-[#666666] hover:text-black transition"
+          >
+            <AppIcon name="refresh" :size="12" />
+            换一批
+          </button>
+          <button
+            @click="router.push('/inspo')"
+            class="text-[12.5px] text-[#666666] hover:text-black transition shrink-0"
+          >
+            查看全部 →
+          </button>
+        </div>
       </div>
 
       <div
+        v-if="realFeedPosts.length > 0"
+        class="flex md:grid md:grid-cols-6 gap-3 overflow-x-auto md:overflow-visible snap-x snap-mandatory no-scrollbar -mx-4 px-4 md:mx-0 md:px-0"
+      >
+        <div
+          v-for="post in realFeedPosts"
+          :key="post.id"
+          @click="openPostDetail(post.id, false)"
+          class="group cursor-pointer flex flex-col w-[35vw] min-w-[116px] max-w-[144px] md:w-auto md:min-w-0 md:max-w-none shrink-0 snap-start"
+        >
+          <div class="relative w-full aspect-[3/4] bg-[#F5F5F5] rounded-2xl overflow-hidden">
+            <img
+              :src="post.coverImageUrl"
+              :alt="post.title"
+              loading="lazy"
+              class="w-full h-full object-cover object-top group-hover:scale-[1.04] transition duration-500"
+            />
+            <button
+              type="button"
+              @click.stop="openPostDetail(post.id, true)"
+              class="opacity-0 group-hover:opacity-100 focus:opacity-100 absolute right-2 bottom-2 z-10 px-2.5 py-1 rounded-full bg-black/80 hover:bg-black text-white backdrop-blur-sm text-[10.5px] font-medium inline-flex items-center gap-1 transition"
+              title="一键抠出上身单品"
+            >
+              <AppIcon name="scissors" :size="11" />
+              抠图拆解
+            </button>
+          </div>
+          <div class="mt-2 px-0.5">
+            <div class="text-[12px] font-medium text-black truncate">{{ post.title }}</div>
+            <div class="flex items-center justify-between text-[10.5px] text-black/50 mt-0.5">
+              <span class="truncate">{{ post.authorName }}</span>
+              <span class="font-mono shrink-0">♥ {{ post.likesCount }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div
+        v-else
         class="flex md:grid md:grid-cols-6 gap-3 overflow-x-auto md:overflow-visible snap-x snap-mandatory no-scrollbar -mx-4 px-4 md:mx-0 md:px-0"
       >
         <div
           v-for="look in trendingLooks"
           :key="look.id"
-          @click="activeLook = look"
+          @click="openInspoLook(look, false)"
           class="group cursor-pointer flex flex-col w-[35vw] min-w-[116px] max-w-[144px] md:w-auto md:min-w-0 md:max-w-none shrink-0 snap-start"
         >
-          <div class="relative w-full aspect-[150/255] md:aspect-[170/290] bg-[#FAFAFA] rounded-2xl overflow-hidden flex items-end justify-center pt-2 px-1">
+          <div class="relative w-full aspect-[3/4] bg-[#F5F5F5] rounded-2xl overflow-hidden">
             <img
               :src="look.modelImageUrl"
               :alt="look.title"
               loading="lazy"
-              class="w-full h-full object-contain object-bottom group-hover:scale-[1.04] transition duration-500"
+              class="w-full h-full object-cover object-top group-hover:scale-[1.04] transition duration-500"
             />
+            <button
+              type="button"
+              @click.stop="openInspoLook(look, true)"
+              class="opacity-0 group-hover:opacity-100 focus:opacity-100 absolute right-2 bottom-2 z-10 px-2.5 py-1 rounded-full bg-black/80 hover:bg-black text-white backdrop-blur-sm text-[10.5px] font-medium inline-flex items-center gap-1 transition"
+              title="一键抠出上身单品"
+            >
+              <AppIcon name="scissors" :size="11" />
+              抠图拆解
+            </button>
           </div>
           <div class="mt-2 px-0.5">
             <div class="flex items-center justify-between text-[11.5px]">
@@ -648,9 +760,24 @@ async function handleToggleInspoLike(lookId: string) {
     </div>
 
     <!-- Direct Look & Piece Modals from Home Inspiration Strip -->
+    <CommunityPostModal
+      :post-id="activePostId"
+      :auto-cutout="activePostAutoCutout"
+      @close="
+        activePostId = null;
+        activePostAutoCutout = false;
+      "
+      @liked-updated="syncPostLike"
+      @deleted="handlePostDeleted"
+      @open-post="(id) => openPostDetail(id, false)"
+    />
     <InspoLookModal
       :look="activeLook"
-      @close="activeLook = null"
+      :auto-cutout="activeLookAutoCutout"
+      @close="
+        activeLook = null;
+        activeLookAutoCutout = false;
+      "
       @toggle-like="handleToggleInspoLike"
       @select-piece="(piece) => (activePiece = piece)"
     />

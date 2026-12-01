@@ -30,6 +30,7 @@ public class SeedDataInitializer implements ApplicationRunner {
     private final PasswordUtil passwordUtil;
     private final JsonUtils jsonUtils;
     private final JdbcTemplate jdbcTemplate;
+    private final CommunityService communityService;
 
     @Override
     public void run(ApplicationArguments args) {
@@ -41,6 +42,7 @@ public class SeedDataInitializer implements ApplicationRunner {
         migrateLegacyCategories();
         backfillDemoItemPrices();
         upgradeLegacySvgAssetsToAltaCutouts();
+        communityService.seedDefaultPostsIfEmpty();
     }
 
     /**
@@ -81,6 +83,77 @@ public class SeedDataInitializer implements ApplicationRunner {
         ensureColumn("user_ai_config", "image_api_key_masked", "VARCHAR(100) DEFAULT NULL");
         ensureColumn("user_preference", "learned_color_scores", "TEXT DEFAULT NULL");
         ensureColumn("user_preference", "learned_pair_scores", "TEXT DEFAULT NULL");
+        ensureCommunityTables();
+    }
+
+    private void ensureCommunityTables() {
+        try {
+            jdbcTemplate.execute("""
+                    CREATE TABLE IF NOT EXISTS community_post (
+                      id BIGINT NOT NULL AUTO_INCREMENT,
+                      user_id BIGINT DEFAULT NULL,
+                      author_name VARCHAR(60) NOT NULL,
+                      author_avatar VARCHAR(500) DEFAULT NULL,
+                      source_type VARCHAR(24) NOT NULL DEFAULT 'ootd_photo',
+                      title VARCHAR(120) NOT NULL,
+                      caption VARCHAR(1000) DEFAULT NULL,
+                      cover_image_url VARCHAR(500) NOT NULL,
+                      gender VARCHAR(16) NOT NULL DEFAULT 'womens',
+                      height_cm INT DEFAULT NULL,
+                      weight_kg INT DEFAULT NULL,
+                      body_shape VARCHAR(32) DEFAULT NULL,
+                      color_season VARCHAR(32) DEFAULT NULL,
+                      city VARCHAR(40) DEFAULT NULL,
+                      weather_temp INT DEFAULT NULL,
+                      scene_tag VARCHAR(32) DEFAULT NULL,
+                      budget_total DECIMAL(10,2) DEFAULT NULL,
+                      hashtags_json TEXT DEFAULT NULL,
+                      worn_items_json TEXT DEFAULT NULL,
+                      likes_count INT NOT NULL DEFAULT 0,
+                      comments_count INT NOT NULL DEFAULT 0,
+                      restyles_count INT NOT NULL DEFAULT 0,
+                      status VARCHAR(16) NOT NULL DEFAULT 'PUBLISHED',
+                      source_platform VARCHAR(24) DEFAULT 'alta',
+                      external_note_id VARCHAR(120) DEFAULT NULL,
+                      source_url VARCHAR(500) DEFAULT NULL,
+                      image_width INT DEFAULT NULL,
+                      image_height INT DEFAULT NULL,
+                      synced_at DATETIME DEFAULT NULL,
+                      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                      PRIMARY KEY (id)
+                    )
+                    """);
+            ensureColumn("community_post", "source_platform", "VARCHAR(24) DEFAULT 'alta'");
+            ensureColumn("community_post", "external_note_id", "VARCHAR(120) DEFAULT NULL");
+            ensureColumn("community_post", "source_url", "VARCHAR(500) DEFAULT NULL");
+            ensureColumn("community_post", "image_width", "INT DEFAULT NULL");
+            ensureColumn("community_post", "image_height", "INT DEFAULT NULL");
+            ensureColumn("community_post", "synced_at", "DATETIME DEFAULT NULL");
+            jdbcTemplate.execute("""
+                    CREATE TABLE IF NOT EXISTS community_like (
+                      id BIGINT NOT NULL AUTO_INCREMENT,
+                      user_id BIGINT NOT NULL,
+                      post_id BIGINT NOT NULL,
+                      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                      PRIMARY KEY (id),
+                      UNIQUE KEY uk_clike_user_post (user_id, post_id)
+                    )
+                    """);
+            jdbcTemplate.execute("""
+                    CREATE TABLE IF NOT EXISTS community_comment (
+                      id BIGINT NOT NULL AUTO_INCREMENT,
+                      post_id BIGINT NOT NULL,
+                      user_id BIGINT NOT NULL,
+                      author_name VARCHAR(60) NOT NULL,
+                      content VARCHAR(500) NOT NULL,
+                      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                      PRIMARY KEY (id)
+                    )
+                    """);
+        } catch (Exception e) {
+            log.debug("Community tables guard note: {}", e.getMessage());
+        }
     }
 
     private void ensureColumn(String table, String column, String definition) {
@@ -178,8 +251,9 @@ public class SeedDataInitializer implements ApplicationRunner {
 
         List<OutfitPlan> allPlans = outfitPlanMapper.selectList(null);
         for (OutfitPlan plan : allPlans) {
-            if (plan.getTryOnImageUrl() != null && plan.getTryOnImageUrl().contains("unsplash.com")) {
-                plan.setTryOnImageUrl("/alta/looks/w2.webp");
+            String tryUrl = plan.getTryOnImageUrl();
+            if (tryUrl != null && (tryUrl.contains("unsplash.com") || tryUrl.startsWith("/alta/looks/"))) {
+                plan.setTryOnImageUrl("/community/look-02.jpg");
                 outfitPlanMapper.updateById(plan);
             }
         }
@@ -554,7 +628,7 @@ public class SeedDataInitializer implements ApplicationRunner {
         ))));
         fav1.setAiReasoning("以衣橱已有的纯白打底与深蓝直筒牛仔裤构建利落基底，焦糖棕乐福鞋与燕麦托特包构成大地色系呼应；若补齐一件米色短款风衣，即可轻松拿捏微凉 18℃ 职场松弛感。");
         fav1.setMatchScore(new BigDecimal("96.00"));
-        fav1.setTryOnImageUrl("/alta/looks/w8.webp");
+        fav1.setTryOnImageUrl("/community/look-08.jpg");
         fav1.setIsFavorite(1);
         fav1.setCreatedAt(now.minusDays(2));
         outfitPlanMapper.insert(fav1);
@@ -568,7 +642,7 @@ public class SeedDataInitializer implements ApplicationRunner {
         fav2.setItemIds(jsonUtils.toJson(List.of(blazerId, teeId, trousersId, loafersId, toteId)));
         fav2.setAiReasoning("浅燕麦微廓形西装打破传统黑西装的刻板感，内搭纯白打底与黑色垂感西装阔腿裤，配合焦糖乐福鞋呈现干净克制的专业气场。");
         fav2.setMatchScore(new BigDecimal("95.00"));
-        fav2.setTryOnImageUrl("/alta/looks/w2.webp");
+        fav2.setTryOnImageUrl("/community/look-04.jpg");
         fav2.setIsFavorite(1);
         fav2.setCreatedAt(now.minusDays(4));
         outfitPlanMapper.insert(fav2);
@@ -581,7 +655,7 @@ public class SeedDataInitializer implements ApplicationRunner {
         fav3.setItemIds(jsonUtils.toJson(List.of(cardiganId, teeId, skirtId, loafersId, saddleId)));
         fav3.setAiReasoning("米白针织开衫与卡其高腰百褶半身裙形成柔和燕麦顺色，焦糖复古马鞍腋下包与乐福鞋首尾呼应，自带温柔约会氛围滤镜。");
         fav3.setMatchScore(new BigDecimal("94.00"));
-        fav3.setTryOnImageUrl("/alta/looks/w5.webp");
+        fav3.setTryOnImageUrl("/community/look-07.jpg");
         fav3.setIsFavorite(1);
         fav3.setCreatedAt(now.minusDays(6));
         outfitPlanMapper.insert(fav3);
