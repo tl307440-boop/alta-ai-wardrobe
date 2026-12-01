@@ -141,7 +141,11 @@ public class PreferenceService {
     public PreferenceDto.PreferenceVo getPreferenceWithAnalytics(Long userId) {
         UserPreference pref = getOrCreateEntity(userId);
         List<WardrobeItem> items = wardrobeItemMapper.selectList(
-                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+                new LambdaQueryWrapper<WardrobeItem>()
+                        .eq(WardrobeItem::getUserId, userId)
+                        .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                .or()
+                                .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
 
         List<String> favStyles = jsonUtils.toStringList(pref.getFavoriteStyles());
         List<String> favColors = jsonUtils.toStringList(pref.getFavoriteColors());

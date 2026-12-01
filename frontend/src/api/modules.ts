@@ -16,6 +16,7 @@ import type {
   CommunityPostDetail,
   CommunityRestyleResult,
   CommunitySyncStatus,
+  CreateRemixPlanPayload,
   CustomStudioModel,
   FlatLayReconstructResult,
   HistoryRecord,
@@ -59,6 +60,7 @@ export const wardrobeApi = {
   detail: (id: number) => unwrap<ItemDetailResponse>(http.get(`/wardrobe/items/${id}`)),
   update: (id: number, payload: Partial<WardrobeItem>) =>
     unwrap<WardrobeItem>(http.put(`/wardrobe/items/${id}`, payload)),
+  promote: (id: number) => unwrap<WardrobeItem>(http.post(`/wardrobe/items/${id}/promote`)),
   remove: (id: number) => unwrap<void>(http.delete(`/wardrobe/items/${id}`)),
 };
 
@@ -103,6 +105,7 @@ export const aiConfigApi = {
   }) => unwrap<AiModelConfig>(http.put('/ai-config', payload)),
   test: (payload?: {
     channel?: string;
+    providerName?: string;
     baseUrl?: string;
     apiKey?: string;
     chatModel?: string;
@@ -235,6 +238,8 @@ export const outfitApi = {
     excludeItemIds?: number[];
     candidateCount?: number;
   }) => unwrap<OutfitPlanVo[]>(http.post('/outfit/recommend/batch', payload, { timeout: 90000 })),
+  createRemix: (payload: CreateRemixPlanPayload) =>
+    unwrap<OutfitPlanVo>(http.post('/outfit/remix', payload, { timeout: 30000 })),
   swapSlot: (planId: number, payload: { category: string; excludeItemIds?: number[] }) =>
     unwrap<OutfitPlanVo>(http.post(`/outfit/plans/${planId}/swap-slot`, payload)),
   saveCollageLayout: (planId: number, nodes: CollageNode[]) =>

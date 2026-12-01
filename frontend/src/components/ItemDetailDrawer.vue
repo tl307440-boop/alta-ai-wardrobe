@@ -6,10 +6,12 @@ import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
 import { CATEGORY_OPTIONS, COLOR_SWATCHES } from '@/utils/constants';
+import { getThumbUrl } from '@/utils/mediaThumb';
 import type { HistoryRecord } from '@/types';
 import AppIcon from './AppIcon.vue';
 import GarmentVisual from './GarmentVisual.vue';
 import CutoutMaskEditorModal from './CutoutMaskEditorModal.vue';
+import ImageLightboxModal, { type LightboxImageItem } from './ImageLightboxModal.vue';
 
 const router = useRouter();
 const wardrobeStore = useWardrobeStore();
@@ -36,6 +38,32 @@ const relatedHistory = ref<HistoryRecord[]>([]);
 const maskEditorOpen = ref(false);
 const savingCutout = ref(false);
 const hasRestoredDraft = ref(false);
+const hdLightboxOpen = ref(false);
+
+const itemLightboxImages = computed<LightboxImageItem[]>(() => {
+  const list: LightboxImageItem[] = [];
+  const proc = form.processedImageUrl?.trim();
+  const orig = wardrobeStore.drawerItem?.originalImageUrl?.trim();
+  if (proc && !proc.startsWith('svg://')) {
+    list.push({
+      src: proc,
+      thumbSrc: getThumbUrl(proc, 480),
+      title: form.name || '单品抠图',
+      subtitle: '高清透明单品图',
+      downloadName: `alta-item-${wardrobeStore.drawerItem?.id || 'cutout'}.png`,
+    });
+  }
+  if (orig && !orig.startsWith('svg://') && orig !== proc) {
+    list.push({
+      src: orig,
+      thumbSrc: getThumbUrl(orig, 480),
+      title: `${form.name || '单品'} · 原图`,
+      subtitle: '上传原始实拍图',
+      downloadName: `alta-item-orig-${wardrobeStore.drawerItem?.id || 'photo'}.jpg`,
+    });
+  }
+  return list;
+});
 
 const ITEM_DRAFT_PREFIX = 'alta_item_draft_v1_';
 let hydrating = false;
@@ -306,12 +334,29 @@ function jumpToCalendar(date: string) {
           </div>
           <!-- Garment Preview Well -->
           <div class="aspect-[4/3] rounded-2xl bg-[#F5F5F5] p-6 flex items-center justify-center relative">
-            <GarmentVisual
-              :image-url="form.processedImageUrl"
-              :svg-type="form.svgType"
-              :color-hex="form.colorHex"
-              :alt="form.name"
-            />
+            <div
+              class="w-full h-full flex items-center justify-center"
+              :class="itemLightboxImages.length > 0 ? 'cursor-zoom-in' : ''"
+              @click="itemLightboxImages.length > 0 && (hdLightboxOpen = true)"
+              :title="itemLightboxImages.length > 0 ? '点击查看高清原图' : undefined"
+            >
+              <GarmentVisual
+                :image-url="form.processedImageUrl"
+                :svg-type="form.svgType"
+                :color-hex="form.colorHex"
+                :alt="form.name"
+                :thumb-width="480"
+              />
+            </div>
+            <button
+              v-if="itemLightboxImages.length > 0"
+              type="button"
+              @click.stop="hdLightboxOpen = true"
+              title="查看高清大图"
+              class="absolute top-3 left-3 w-8 h-8 rounded-full bg-white/95 hover:bg-black hover:text-white border border-black/15 text-black shadow-sm transition flex items-center justify-center"
+            >
+              <AppIcon name="maximize" :size="13" />
+            </button>
             <button
               v-if="canEditMask"
               type="button"
@@ -531,5 +576,11 @@ function jumpToCalendar(date: string) {
     :cutout-url="form.processedImageUrl"
     @close="maskEditorOpen = false"
     @apply="handleMaskApply"
+  />
+
+  <ImageLightboxModal
+    :open="hdLightboxOpen"
+    :images="itemLightboxImages"
+    @close="hdLightboxOpen = false"
   />
 </template>

@@ -8,6 +8,7 @@ import { useWardrobeStore } from '@/stores/wardrobe';
 import { useVisionStore, type ScanPiece } from '@/stores/vision';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import { useToastStore } from '@/stores/toast';
+import { useOutfitRemix, type RemixDraftCandidate } from '@/composables/useOutfitRemix';
 import { tryBrowserCutout, trySmartSingleCutout, type CutoutEngineMode } from '@/utils/cutout';
 import {
   disposeParsedClothesMap,
@@ -47,6 +48,10 @@ const wardrobeStore = useWardrobeStore();
 const visionStore = useVisionStore();
 const aiJobsStore = useAiJobsStore();
 const toast = useToastStore();
+const { remixing: remixingStudio, sendToLookbookRemix } = useOutfitRemix();
+const expandedOwnedShopMap = ref<Record<number, boolean>>({});
+const savingInspoItemIdx = ref<number | null>(null);
+const preparingInspoRemix = ref(false);
 
 const {
   scanMode,
@@ -1225,6 +1230,7 @@ async function runInspirationAnalysis() {
     inspirationState.notice = res.notice || '';
     inspirationState.activeHotspot = 0;
     inspirationState.done = true;
+    expandedOwnedShopMap.value = {};
     await visionStore.inspoProgress.finish();
   } catch (e: any) {
     visionStore.inspoProgress.fail();
@@ -1282,6 +1288,183 @@ watch(scanMode, (m) => {
   if (m === 'inspiration') ensureInspirationLoaded();
   if (m === 'item') preloadSegFormerSession();
 });
+
+function toggleOwnedShopLinks(idx: number) {
+  expandedOwnedShopMap.value = {
+    ...expandedOwnedShopMap.value,
+    [idx]: !expandedOwnedShopMap.value[idx],
+  };
+}
+
+async function extractStreetSnapPieceFiles(
+  file: File,
+  bbox?: BoundingBox | null,
+  slug = 'street-piece'
+): Promise<{ cropFile: File | null; cutoutFile: File | null }> {
+  try {
+    let cropFile: File | null = null;
+    if (bbox && bbox.w > 0.03 && bbox.h > 0.03) {
+      const cropped = await cropImageRegion(file, bbox, { padding: 0.06, name: slug });
+      cropFile = cropped.file;
+    } else {
+      cropFile = file;
+    }
+    const cutout = await tryBrowserCutout(cropFile, 16000);
+    return { cropFile, cutoutFile: cutout?.cutoutFile || null };
+  } catch {
+    return { cropFile: null, cutoutFile: null };
+  }
+}
+
+async function saveInspirationItemToCloset(item: any, idx: number) {
+  if (savingInspoItemIdx.value !== null) return;
+  savingInspoItemIdx.value = idx;
+  try {
+    let processedImageUrl = `svg://${item.svgType || 'tshirt'}`;
+    let originalImageUrl: string | undefined;
+    if (inspirationState.file) {
+      toast.show(`正在为「${item.name}」生成透明抠图并收入衣橱…`);
+      const { cropFile, cutoutFile } = await extractStreetSnapPieceFiles(
+        inspirationState.file,
+        item.bbox,
+        `street-${idx + 1}`
+      );
+      if (cropFile || cutoutFile) {
+        try {
+          const fd = new FormData();
+          fd.append('file', cropFile || cutoutFile!);
+          if (cutoutFile) fd.append('cutoutFile', cutoutFile);
+          const stored = await visionApi.storeItemImage(fd);
+          processedImageUrl = stored.processedImageUrl;
+          originalImageUrl = stored.originalImageUrl;
+        } catch {
+          // Graceful fallback to studio illustration
+        }
+      }
+    }
+    await wardrobeStore.createItem({
+      name: item.name,
+      category: item.category || 'top',
+      color: item.color || '米白',
+      colorHex: item.colorHex || '#EFECE6',
+      seasons: ['春', '秋'],
+      styleTags: item.styleTags?.length ? item.styleTags : ['街拍灵感'],
+      svgType: item.svgType || 'tshirt',
+      processedImageUrl,
+      originalImageUrl,
+      sourceType: 'screenshot',
+    });
+    toast.show(
+      processedImageUrl.startsWith('/uploads/')
+        ? `已将「${item.name}」的实拍抠图收入衣橱`
+        : `已将「${item.name}」收入衣橱`
+    );
+  } catch (e: any) {
+    toast.show(e?.message || '收入衣橱失败');
+  } finally {
+    savingInspoItemIdx.value = null;
+  }
+}
+
+async function remixSelectedPiecesToLookbook() {
+  const chosen = itemScan.pieces.filter((p) => p.selected && !p.saved);
+  if (!chosen.length || remixingStudio.value) return;
+  const candidates: RemixDraftCandidate[] = chosen.slice(0, 8).map((p) => {
+    const useFlatLay = p.activeVisualSource === 'flatlay' && Boolean(p.flatLayStudioUrl);
+    return {
+      name: p.name,
+      category: p.category || 'top',
+      color: p.color || '米白',
+      colorHex: p.colorHex || '#EFECE6',
+      seasons: p.seasons?.length ? [...p.seasons] : ['春', '秋'],
+      styleTags: p.styleTags?.length ? [...p.styleTags] : ['灵感 Remix'],
+      material: p.material,
+      svgType: p.svgType,
+      cropFile: useFlatLay ? null : p.cropFile,
+      cutoutFile: useFlatLay ? null : p.cutoutFile,
+      processedImageUrl: useFlatLay
+        ? p.flatLayStudioUrl
+        : p.processedImageUrl && !p.processedImageUrl.startsWith('data:') && !p.processedImageUrl.startsWith('svg://')
+          ? p.processedImageUrl
+          : undefined,
+      searchKeywords: `${p.color || ''} ${p.name}`.trim(),
+    };
+  });
+  await sendToLookbookRemix({
+    themeTitle: `抠图 Remix · ${chosen[0]?.name || '多件试穿'}`.slice(0, 28),
+    sceneTag: '抠图画板试穿',
+    sourceLabel: '来自 AI 抠图工作台',
+    candidates,
+    targetMode: 'collage',
+  });
+}
+
+async function remixStreetSnapToLookbook() {
+  if (!inspirationState.items.length || preparingInspoRemix.value || remixingStudio.value) return;
+  preparingInspoRemix.value = true;
+  let parsed: ParsedClothesMap | null = null;
+  try {
+    const segByCat = new Map<string, { cropFile: File; cutoutFile: File }>();
+    if (inspirationState.file) {
+      toast.show('正在为街拍单品生成透明抠图并送入画板试穿…');
+      try {
+        parsed = await parseClothesSemanticMap(inspirationState.file, 45000);
+        const specs = planGarmentsFromSemanticMap(parsed);
+        for (const spec of specs) {
+          const disc = await extractDiscoveredGarment(parsed, spec, 'street-remix');
+          if (disc && !segByCat.has(disc.category)) {
+            segByCat.set(disc.category, { cropFile: disc.cropFile, cutoutFile: disc.cutoutFile });
+          }
+        }
+      } catch {
+        // Fallback to per-bbox crop cutout below
+      }
+    }
+
+    const candidates: RemixDraftCandidate[] = [];
+    for (let i = 0; i < Math.min(inspirationState.items.length, 6); i++) {
+      const item = inspirationState.items[i];
+      let cropFile: File | null = null;
+      let cutoutFile: File | null = null;
+
+      if (inspirationState.file) {
+        const segHit = segByCat.get(item.category);
+        if (segHit) {
+          cropFile = segHit.cropFile;
+          cutoutFile = segHit.cutoutFile;
+          segByCat.delete(item.category);
+        } else if (item.bbox) {
+          const extracted = await extractStreetSnapPieceFiles(inspirationState.file, item.bbox, `snap-${i + 1}`);
+          cropFile = extracted.cropFile;
+          cutoutFile = extracted.cutoutFile;
+        }
+      }
+
+      candidates.push({
+        name: item.name,
+        category: item.category || 'top',
+        color: item.color || '米白',
+        colorHex: item.colorHex || '#EFECE6',
+        svgType: item.svgType,
+        cropFile,
+        cutoutFile,
+        searchKeywords: item.searchQuery || `${item.color || ''} ${item.name}`.trim(),
+        styleTags: item.styleTags?.length ? item.styleTags : ['街拍 Remix'],
+      });
+    }
+
+    await sendToLookbookRemix({
+      themeTitle: `街拍 Remix · ${(inspirationState.overallStyle || '灵感造型').slice(0, 18)}`,
+      sceneTag: '街拍抠图试穿',
+      sourceLabel: '来自街拍找同款拆解',
+      candidates,
+      targetMode: 'collage',
+    });
+  } finally {
+    disposeParsedClothesMap(parsed);
+    preparingInspoRemix.value = false;
+  }
+}
 
 function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
@@ -1998,14 +2181,27 @@ function sleep(ms: number) {
               <span class="text-[12.5px] text-[#666666]">
                 已选 <span class="font-mono text-black">{{ selectedCount }}</span> / {{ selectablePieces.length }}
               </span>
-              <button
-                type="button"
-                @click="saveSelectedPieces"
-                :disabled="selectedCount === 0 || savingItem"
-                class="min-w-[170px] px-8 py-3 rounded-full bg-black hover:bg-black/85 disabled:bg-black/15 disabled:text-black/40 text-white text-[14px] font-medium transition"
-              >
-                {{ savingItem ? '正在添加…' : '添加到衣橱' }}
-              </button>
+              <div class="flex items-center gap-2 flex-wrap justify-end">
+                <button
+                  type="button"
+                  @click="remixSelectedPiecesToLookbook"
+                  :disabled="selectedCount === 0 || savingItem || remixingStudio"
+                  class="px-4 py-2.5 rounded-full bg-white hover:bg-[#F5F5F5] border border-black/20 hover:border-black disabled:opacity-40 text-black text-[13px] font-medium inline-flex items-center gap-1.5 transition"
+                  title="不先入正式衣橱，直接把已选抠图送到画板自由混搭与 AI 试穿"
+                >
+                  <AppIcon v-if="remixingStudio" name="loader" :size="13" class="animate-spin" />
+                  <AppIcon v-else name="layers" :size="13" />
+                  {{ remixingStudio ? '送入画板中…' : '先去画板试穿' }}
+                </button>
+                <button
+                  type="button"
+                  @click="saveSelectedPieces"
+                  :disabled="selectedCount === 0 || savingItem || remixingStudio"
+                  class="min-w-[150px] px-7 py-2.5 rounded-full bg-black hover:bg-black/85 disabled:bg-black/15 disabled:text-black/40 text-white text-[13.5px] font-medium transition"
+                >
+                  {{ savingItem ? '正在添加…' : '添加到衣橱' }}
+                </button>
+              </div>
             </template>
           </div>
         </div>
@@ -2160,11 +2356,24 @@ function sleep(ms: number) {
 
         <div class="bg-white rounded-3xl border border-black/[0.08] p-5 md:p-6">
           <div class="mb-4 space-y-3">
-            <div>
-              <h3 class="text-[16px] font-semibold text-black">拆解与衣橱比对</h3>
-              <p class="text-[12px] text-[#666666] mt-0.5">
-                {{ inspirationState.notice || `已识别 ${inspirationState.items.length} 件单品 · 仅检索 @${authStore.user?.username} 的个人衣橱` }}
-              </p>
+            <div class="flex flex-wrap items-start justify-between gap-2.5">
+              <div>
+                <h3 class="text-[16px] font-semibold text-black">拆解与衣橱比对</h3>
+                <p class="text-[12px] text-[#666666] mt-0.5">
+                  {{ inspirationState.notice || `已识别 ${inspirationState.items.length} 件单品 · 仅检索 @${authStore.user?.username} 的个人衣橱` }}
+                </p>
+              </div>
+              <button
+                v-if="inspirationState.items.length > 0"
+                type="button"
+                @click="remixStreetSnapToLookbook"
+                :disabled="preparingInspoRemix || remixingStudio || inspirationState.isAnalyzing"
+                class="px-4 py-2 rounded-full bg-black hover:bg-[#262626] disabled:opacity-50 text-white text-[12px] font-medium inline-flex items-center gap-1.5 shrink-0 transition"
+              >
+                <AppIcon v-if="preparingInspoRemix || remixingStudio" name="loader" :size="13" class="animate-spin" />
+                <AppIcon v-else name="layers" :size="13" />
+                {{ preparingInspoRemix || remixingStudio ? '抠图送入画板中…' : '抠图进画板试穿' }}
+              </button>
             </div>
             <AltaProgressBar
               v-if="visionStore.inspoProgress.active"
@@ -2214,7 +2423,85 @@ function sleep(ms: number) {
                 </div>
               </div>
 
-              <div v-if="!item.matchedWardrobe" class="mt-3 pt-3 border-t border-black/[0.06] space-y-3">
+              <!-- Owned-item Match: Always Keep Collapsed External Purchase Entry (5 Platforms) -->
+              <div v-if="item.matchedWardrobe" class="mt-3 pt-2.5 border-t border-black/[0.06] space-y-2.5">
+                <div class="flex items-center justify-between gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    @click.stop="toggleOwnedShopLinks(idx)"
+                    class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11.5px] font-medium transition"
+                    :class="
+                      expandedOwnedShopMap[idx]
+                        ? 'bg-black text-white border-black'
+                        : 'bg-[#FAFAFA] hover:bg-black hover:text-white border-black/15 text-black'
+                    "
+                  >
+                    <AppIcon name="shopping-bag" :size="12" />
+                    <span>也想买原同款 · 5平台比价</span>
+                    <AppIcon
+                      name="chevron-right"
+                      :size="12"
+                      class="transition-transform"
+                      :class="expandedOwnedShopMap[idx] ? 'rotate-90' : ''"
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    @click.stop="saveInspirationItemToCloset(item, idx)"
+                    :disabled="savingInspoItemIdx === idx"
+                    class="text-[11px] font-medium text-[#666666] hover:text-black underline underline-offset-4 disabled:opacity-50"
+                  >
+                    {{ savingInspoItemIdx === idx ? '抠图入橱中…' : '+ 另存原款到衣橱' }}
+                  </button>
+                </div>
+
+                <div
+                  v-if="expandedOwnedShopMap[idx]"
+                  class="rounded-2xl bg-[#FAFAFA] border border-black/[0.06] p-3 space-y-2.5"
+                  @click.stop
+                >
+                  <div v-if="item.products?.length" class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div
+                      v-for="prod in item.products"
+                      :key="prod.id"
+                      class="p-2 rounded-xl bg-white border border-black/[0.08] flex items-center gap-2.5"
+                    >
+                      <div class="w-10 h-10 rounded-lg bg-[#F5F5F5] p-1 shrink-0">
+                        <GarmentVisual :image-url="prod.imageUrl" :svg-type="prod.svgType" :color-hex="prod.colorHex" :alt="prod.title" />
+                      </div>
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-1">
+                          <span class="text-[9.5px] px-1.5 py-0.5 rounded font-medium shrink-0" :class="platformBadgeClass(prod.platform)">
+                            {{ prod.platformLabel }}
+                          </span>
+                          <span class="text-[11.5px] font-medium text-black truncate">{{ prod.title }}</span>
+                        </div>
+                        <div class="flex items-center justify-between mt-0.5">
+                          <span class="font-mono font-semibold text-[12px] text-black">¥{{ prod.price }}</span>
+                          <button
+                            type="button"
+                            @click.stop="wardrobeStore.activeProductModal = prod"
+                            class="text-[11px] font-medium text-black underline underline-offset-4"
+                          >
+                            去看看 ↗
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <ExternalShopLinks
+                    :search-query="item.searchQuery || `${item.color} ${item.name}`"
+                    :links="item.externalLinks"
+                    :budget-limit="inspirationState.budget"
+                    :source-file="inspirationState.file"
+                    :bbox="item.bbox"
+                    :item-name="item.name"
+                    compact
+                  />
+                </div>
+              </div>
+
+              <div v-else class="mt-3 pt-3 border-t border-black/[0.06] space-y-3">
                 <div v-if="item.products?.length" class="space-y-2.5">
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div
@@ -2245,7 +2532,17 @@ function sleep(ms: number) {
                     </div>
                   </div>
                   <div class="pt-1">
-                    <p class="text-[11px] text-[#666666] mb-1.5">站外更多平台搜索同款（支持调整关键词）</p>
+                    <div class="flex items-center justify-between gap-2 mb-1.5">
+                      <p class="text-[11px] text-[#666666]">站外更多平台搜索同款（支持调整关键词）</p>
+                      <button
+                        type="button"
+                        @click.stop="saveInspirationItemToCloset(item, idx)"
+                        :disabled="savingInspoItemIdx === idx"
+                        class="text-[11px] font-medium text-black underline underline-offset-4 disabled:opacity-50"
+                      >
+                        {{ savingInspoItemIdx === idx ? '抠图入橱中…' : '+ 收入衣橱' }}
+                      </button>
+                    </div>
                     <ExternalShopLinks
                       :search-query="item.searchQuery || `${item.color} ${item.name}`"
                       :links="item.externalLinks"
@@ -2264,22 +2561,11 @@ function sleep(ms: number) {
                     </span>
                     <button
                       type="button"
-                      @click.stop="
-                        wardrobeStore.createItem({
-                          name: item.name,
-                          category: item.category,
-                          color: item.color,
-                          colorHex: item.colorHex,
-                          seasons: ['春', '秋'],
-                          styleTags: item.styleTags?.length ? item.styleTags : ['街拍灵感'],
-                          svgType: item.svgType || 'tshirt',
-                          processedImageUrl: `svg://${item.svgType || 'tshirt'}`,
-                          sourceType: 'screenshot',
-                        }).then(() => toast.show(`已将「${item.name}」记入衣橱待入清单`))
-                      "
-                      class="text-[11px] font-medium text-black underline underline-offset-4"
+                      @click.stop="saveInspirationItemToCloset(item, idx)"
+                      :disabled="savingInspoItemIdx === idx"
+                      class="text-[11px] font-medium text-black underline underline-offset-4 disabled:opacity-50"
                     >
-                      + 收入衣橱
+                      {{ savingInspoItemIdx === idx ? '抠图入橱中…' : '+ 收入衣橱' }}
                     </button>
                   </div>
                   <ExternalShopLinks

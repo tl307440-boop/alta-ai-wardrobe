@@ -8,6 +8,7 @@ import lombok.NoArgsConstructor;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 public class AiConfigDto {
 
@@ -64,6 +65,7 @@ public class AiConfigDto {
     public static class TestRequest {
         /** Optional channel filter: all (default), chat, vision, image, vton */
         private String channel;
+        private String providerName;
         private String baseUrl;
         private String apiKey;
         private String chatModel;
@@ -76,6 +78,20 @@ public class AiConfigDto {
         private Boolean vtonEnabled;
         private String vtonApiKey;
         private String vtonModel;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ProviderProfileVo {
+        private String providerName;
+        private String baseUrl;
+        private boolean hasApiKey;
+        private String apiKeyMasked;
+        private String chatModel;
+        private String visionModel;
+        private String imageModel;
     }
 
     @Data
@@ -113,6 +129,7 @@ public class AiConfigDto {
         private String vtonApiKeyMasked;
         private boolean vtonKeyReusesMain;
         private String vtonPublicBaseUrl;
+        private Map<String, ProviderProfileVo> providerProfiles;
         private LocalDateTime updatedAt;
     }
 

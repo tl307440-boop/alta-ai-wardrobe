@@ -47,6 +47,8 @@ public class UserAiConfig {
     private String vtonApiKeyMasked;
     @TableField(updateStrategy = FieldStrategy.ALWAYS)
     private String vtonPublicBaseUrl;
+    @TableField(updateStrategy = FieldStrategy.ALWAYS)
+    private String providerProfilesJson;
     private Integer enabled;
     private LocalDateTime updatedAt;
 }

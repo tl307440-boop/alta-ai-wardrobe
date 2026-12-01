@@ -388,7 +388,11 @@ public class OutfitRecommendationService {
     private RecommendationContext prepareRecommendationContext(Long userId, OutfitDto.RecommendRequest req) {
         UserPreference pref = preferenceService.getOrCreateEntity(userId);
         List<WardrobeItem> wardrobe = wardrobeItemMapper.selectList(
-                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+                new LambdaQueryWrapper<WardrobeItem>()
+                        .eq(WardrobeItem::getUserId, userId)
+                        .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                .or()
+                                .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
         BigDecimal budget = req.getBudgetLimit() != null ? req.getBudgetLimit() : pref.getBudgetLimit();
 
         WeatherVo weather = resolveWeather(pref, req);
@@ -1154,6 +1158,7 @@ public class OutfitRecommendationService {
                 new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
         String targetCat = wardrobeService.normalizeCategory(req.getCategory());
         List<WardrobeItem> sameCat = wardrobe.stream()
+                .filter(w -> !WardrobeService.isRemixDraft(w))
                 .filter(w -> targetCat.equals(w.getCategory()))
                 .collect(Collectors.toList());
         if (sameCat.isEmpty()) {
@@ -2952,10 +2957,212 @@ public class OutfitRecommendationService {
     }
 
     public OutfitDto.PlanVo applyTryOnCover(Long userId, Long planId, String previewImageUrl) {
+        return applyTryOnCover(userId, planId, previewImageUrl, null, null, null);
+    }
+
+    public OutfitDto.PlanVo applyTryOnCover(Long userId,
+                                            Long planId,
+                                            String previewImageUrl,
+                                            Long sourcePlanId,
+                                            List<Long> syncedItemIds,
+                                            String syncedThemeTitle) {
         OutfitPlan plan = requireOwnedPlan(userId, planId);
         plan.setTryOnImageUrl(previewImageUrl);
+
+        OutfitPlan sourcePlan = null;
+        if (sourcePlanId != null && !Objects.equals(sourcePlanId, planId)) {
+            OutfitPlan candidate = outfitPlanMapper.selectById(sourcePlanId);
+            if (candidate != null && Objects.equals(candidate.getUserId(), userId)) {
+                sourcePlan = candidate;
+            }
+        }
+
+        List<Long> candidateIds = new ArrayList<>();
+        if (syncedItemIds != null && !syncedItemIds.isEmpty()) {
+            for (Long id : syncedItemIds) {
+                if (id != null && id > 0 && !candidateIds.contains(id)) {
+                    candidateIds.add(id);
+                }
+            }
+        }
+        if (candidateIds.isEmpty() && sourcePlan != null) {
+            for (Long id : jsonUtils.toLongList(sourcePlan.getItemIds())) {
+                if (id != null && id > 0 && !candidateIds.contains(id)) {
+                    candidateIds.add(id);
+                }
+            }
+        }
+
+        if (!candidateIds.isEmpty()) {
+            List<WardrobeItem> owned = wardrobeItemMapper.selectList(
+                    new LambdaQueryWrapper<WardrobeItem>()
+                            .eq(WardrobeItem::getUserId, userId)
+                            .in(WardrobeItem::getId, candidateIds));
+            Set<Long> ownedIdSet = owned.stream()
+                    .map(WardrobeItem::getId)
+                    .collect(Collectors.toSet());
+            List<Long> validSyncedIds = candidateIds.stream()
+                    .filter(ownedIdSet::contains)
+                    .collect(Collectors.toList());
+
+            List<Long> currentIds = jsonUtils.toLongList(plan.getItemIds());
+            if (!validSyncedIds.isEmpty() && !validSyncedIds.equals(currentIds)) {
+                plan.setItemIds(jsonUtils.toJson(validSyncedIds));
+                if (sourcePlan != null) {
+                    plan.setMissingItems(sourcePlan.getMissingItems() != null ? sourcePlan.getMissingItems() : "[]");
+                    plan.setCollageLayout(sourcePlan.getCollageLayout());
+                    if (sourcePlan.getThemeTitle() != null && !sourcePlan.getThemeTitle().isBlank()) {
+                        plan.setThemeTitle(sourcePlan.getThemeTitle());
+                    } else if (syncedThemeTitle != null && !syncedThemeTitle.isBlank()) {
+                        plan.setThemeTitle(syncedThemeTitle.trim());
+                    }
+                    if (sourcePlan.getSceneTag() != null && !sourcePlan.getSceneTag().isBlank()) {
+                        plan.setSceneTag(sourcePlan.getSceneTag());
+                    }
+                } else {
+                    plan.setCollageLayout(null);
+                    if (syncedThemeTitle != null && !syncedThemeTitle.isBlank()) {
+                        plan.setThemeTitle(syncedThemeTitle.trim());
+                    }
+                }
+            }
+        }
+
         outfitPlanMapper.updateById(plan);
         return getPlanById(userId, planId);
+    }
+
+    /**
+     * Generalized Remix entry: turns cutout/uploaded garments (optionally mixed with existing wardrobe items)
+     * into a real OutfitPlan backed by non-polluting remix_draft items so flat-lay collage, VTON 1:1 try-on,
+     * external 5-platform shopping, and 1-click promote-to-closet all work natively.
+     */
+    @Transactional
+    public OutfitDto.PlanVo createRemixPlan(Long userId, OutfitDto.CreateRemixPlanRequest req) {
+        if (req == null || req.getItems() == null || req.getItems().isEmpty()) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "请至少提供 1 件单品用于 Remix 试穿");
+        }
+        if (req.getItems().size() > 8) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "单次 Remix 最多支持 8 件单品");
+        }
+
+        UserPreference pref = preferenceService.getOrCreateEntity(userId);
+        WeatherVo weather = weatherApiClient.getCurrentWeather(pref.getDefaultCity());
+        List<Long> resolvedItemIds = new ArrayList<>();
+        int draftCount = 0;
+        int closetCount = 0;
+
+        for (OutfitDto.RemixItemInput input : req.getItems()) {
+            if (input == null) continue;
+            if (input.getExistingWardrobeItemId() != null && input.getExistingWardrobeItemId() > 0) {
+                WardrobeItem owned = wardrobeService.requireOwnedItem(userId, input.getExistingWardrobeItemId());
+                if (!resolvedItemIds.contains(owned.getId())) {
+                    resolvedItemIds.add(owned.getId());
+                    closetCount++;
+                }
+                continue;
+            }
+
+            String name = (input.getName() != null && !input.getName().isBlank())
+                    ? input.getName().trim() : "灵感抠图单品";
+            if (name.length() > 95) {
+                name = name.substring(0, 95);
+            }
+            String category = wardrobeService.normalizeCategory(input.getCategory());
+            String color = (input.getColor() != null && !input.getColor().isBlank())
+                    ? input.getColor().trim() : "米白";
+            String colorHex = (input.getColorHex() != null && !input.getColorHex().isBlank())
+                    ? input.getColorHex().trim() : "#EFECE6";
+            String svgType = (input.getSvgType() != null && !input.getSvgType().isBlank())
+                    ? input.getSvgType().trim() : wardrobeService.inferSvgType(category, name);
+
+            String processedUrl = input.getProcessedImageUrl();
+            if (processedUrl != null && !processedUrl.isBlank()) {
+                processedUrl = processedUrl.trim();
+                if (!wardrobeService.isSafeItemImageUrl(userId, processedUrl)) {
+                    throw new BusinessException(ErrorCode.FORBIDDEN, "非法的单品图片路径，请先上传抠图后再送入画板");
+                }
+            } else {
+                processedUrl = SeedDataInitializer.resolveAltaPieceCutout(svgType, name, color);
+            }
+
+            String originalUrl = null;
+            if (input.getOriginalImageUrl() != null && !input.getOriginalImageUrl().isBlank()
+                    && wardrobeService.isSafeItemImageUrl(userId, input.getOriginalImageUrl())) {
+                originalUrl = input.getOriginalImageUrl().trim();
+            }
+
+            WardrobeDto.CreateItemRequest createReq = new WardrobeDto.CreateItemRequest();
+            createReq.setName(name);
+            createReq.setCategory(category);
+            createReq.setSubCategory(input.getSubCategory());
+            createReq.setColor(color);
+            createReq.setColorHex(colorHex);
+            createReq.setSeasons(input.getSeasons() != null && !input.getSeasons().isEmpty()
+                    ? input.getSeasons() : List.of("春", "秋"));
+            createReq.setStyleTags(input.getStyleTags() != null && !input.getStyleTags().isEmpty()
+                    ? input.getStyleTags() : List.of("灵感 Remix"));
+            createReq.setMaterial(input.getMaterial());
+            createReq.setSvgType(svgType);
+            createReq.setProcessedImageUrl(processedUrl);
+            createReq.setOriginalImageUrl(originalUrl);
+            createReq.setSourceType(WardrobeService.SOURCE_REMIX_DRAFT);
+            String remark = input.getRemark();
+            if ((remark == null || remark.isBlank()) && input.getSearchKeywords() != null && !input.getSearchKeywords().isBlank()) {
+                remark = input.getSearchKeywords().trim();
+            }
+            if (remark != null && remark.length() > 240) {
+                remark = remark.substring(0, 240);
+            }
+            createReq.setRemark(remark);
+
+            WardrobeDto.ItemVo created = wardrobeService.createItem(userId, createReq);
+            resolvedItemIds.add(created.getId());
+            draftCount++;
+        }
+
+        if (resolvedItemIds.isEmpty()) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "未能生成有效的 Remix 单品");
+        }
+
+        String title = (req.getThemeTitle() != null && !req.getThemeTitle().isBlank())
+                ? req.getThemeTitle().trim() : "灵感 Remix · 抠图试穿";
+        if (title.length() > 95) {
+            title = title.substring(0, 95);
+        }
+        String sceneTag = (req.getSceneTag() != null && !req.getSceneTag().isBlank())
+                ? req.getSceneTag().trim() : "灵感 Remix 试穿";
+        String sourceLabel = (req.getSourceLabel() != null && !req.getSourceLabel().isBlank())
+                ? req.getSourceLabel().trim() : "抠图进画板试穿";
+
+        String reasoning = (req.getAiReasoning() != null && !req.getAiReasoning().isBlank())
+                ? req.getAiReasoning().trim()
+                : String.format("已通过「%s」载入 %d 件单品（含 %d 件灵感草稿抠图%s），不会污染正式衣橱；支持自由拼贴、局部换用我的衣橱单品、一键 AI 模特上身试穿，以及满意后 5 平台比价或正式收入衣橱。",
+                sourceLabel, resolvedItemIds.size(), draftCount,
+                closetCount > 0 ? " + " + closetCount + " 件衣橱已有单品" : "");
+
+        OutfitPlan plan = new OutfitPlan();
+        plan.setUserId(userId);
+        plan.setThemeTitle(title);
+        plan.setTriggerType("remix_cutout");
+        plan.setSceneTag(sceneTag);
+        plan.setWeatherSnapshot(jsonUtils.toJson(weather));
+        plan.setUserQuery(sourceLabel);
+        if (req.getSourceImageUrl() != null && !req.getSourceImageUrl().isBlank()
+                && !req.getSourceImageUrl().trim().startsWith("data:")) {
+            String srcImg = req.getSourceImageUrl().trim();
+            plan.setInspirationImageUrl(srcImg.length() > 480 ? srcImg.substring(0, 480) : srcImg);
+        }
+        plan.setItemIds(jsonUtils.toJson(resolvedItemIds));
+        plan.setMissingItems("[]");
+        plan.setRecommendedProductIds("[]");
+        plan.setAiReasoning(reasoning);
+        plan.setMatchScore(new BigDecimal("96.0"));
+        plan.setIsFavorite(0);
+        plan.setCreatedAt(LocalDateTime.now());
+        outfitPlanMapper.insert(plan);
+
+        return getPlanById(userId, plan.getId());
     }
 
     public OutfitPlan requireOwnedPlan(Long userId, Long planId) {

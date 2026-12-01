@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS `user_ai_config` (
   `vton_api_key_encrypted` TEXT DEFAULT NULL COMMENT 'VTON专用加密API Key',
   `vton_api_key_masked` VARCHAR(100) DEFAULT NULL COMMENT 'VTON专用脱敏API Key',
   `vton_public_base_url` VARCHAR(500) DEFAULT NULL COMMENT '供百炼拉取图片的公网基地址',
+  `provider_profiles_json` TEXT DEFAULT NULL COMMENT '按主站供应商隔离保存的加密配置档案JSON',
   `enabled` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用真实大模型调用',
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`),

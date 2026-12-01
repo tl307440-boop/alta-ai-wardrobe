@@ -11,6 +11,7 @@
   - `backend/`: Spring Boot 3.2 (Java 17/21) + MyBatis-Plus + MySQL 8.0 (with `dev` H2 MySQL-mode file DB fallback) + JJWT + BCrypt + AES-256-GCM encrypted user AI config + OpenAI-compatible Multimodal LLM Client + Open-Meteo Weather Client + China Inspo Catalog & Multi-Tenant Like Persistence.
   - `frontend/`: Vue 3 (`<script setup lang="ts">`) + Vite 5 + TypeScript + Tailwind CSS + Pinia + Vue Router 4 + Axios + `@imgly/background-removal` (browser-side AI cutout with graceful fallback).
   - `docker-compose.yml`: One-command MySQL 8.0 service pre-configured with `ai_wardrobe` schema.
+  - `tools/`: Xiaohongshu sync worker (`sync-xhs.mjs`) and the cross-environment real-photo replay (`replay-community.mjs`). See §6.
 
 ---
 
@@ -146,3 +147,23 @@ pnpm build      # Type-check + production bundle verification
 Whenever verifying UI/layout (`http://localhost:5173`) or inspecting live web targets:
 1. Prefer globally configured `chrome-devtools` MCP (`--autoConnect` to local Chrome): start with `list_pages`, then `new_page` / `navigate_page` → `take_snapshot` / `take_screenshot` / `evaluate_script` / `list_console_messages`.
 2. Only fall back to the built-in `browser` subagent when `chrome-devtools` MCP is unavailable.
+
+---
+
+## 6. Real-Photo Library Does Not Travel with Git
+
+Xiaohongshu OOTD cards (`community_post.source_type = xhs_sync`) are written straight into whichever database the running backend is using, via `POST /api/community/ingest`. They are **not** in the PR, the Docker image, or the seed SQL. A fresh environment only has the built-in flat-lay seeds until someone replays the library. Covers are content-addressed files under `backend/uploads/community/` (`/uploads/community/xhs_<sha>.webp`); the H2 file is `backend/data/ai_wardrobe.mv.db`. Neither directory is committed.
+
+The deployed stack is the Aliyun ECS from `scripts/deploy-aliyun.ps1` (SSH host `smart_campus`, host port `8680`, upload volume `/opt/alta_wardrobe/uploads`). That host is the test / online environment for this repo. Moving the local library there:
+
+1. Local backend is up (`mvn spring-boot:run`, default `http://127.0.0.1:8080`) and `backend/uploads/community/` still has the cover files.
+2. The target already has the seeded `demo_user` (credentials in `tools/xhs-sync.config.json`, overridable with `ALTA_USERNAME` / `ALTA_PASSWORD`).
+3. Replay published `xhs_sync` posts only. Deleted posts are not in the public feed, so they stay deleted.
+
+```powershell
+node tools/replay-community.mjs --to http://<ecs-host>:8680
+```
+
+The script reads posts from `--from` (default `tools/xhs-sync.config.json` → `altaBaseUrl`), attaches each cover as `imageBase64`, and posts batches of 4 to the target `/api/community/ingest`. The target dedupes on `externalNoteId`: a second run updates like-counts and source links, it does not insert a second card or a second file. `sourceUrl` is kept so each card still points at the original note.
+
+Xiaohongshu images belong to their authors. This library is a local cache plus a source link. Confirm the usage terms before a public launch. Do not commit `backend/data/` or `backend/uploads/`.

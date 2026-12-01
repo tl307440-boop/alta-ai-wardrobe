@@ -166,7 +166,25 @@ public class TryOnJobService {
             throw new BusinessException(ErrorCode.PARAM_INVALID, "该生成任务尚未产出可用图片");
         }
         Long planId = targetPlanId != null ? targetPlanId : job.getPlanId();
-        return outfitRecommendationService.applyTryOnCover(userId, planId, job.getPreviewImageUrl());
+        List<Long> syncedItemIds = new java.util.ArrayList<>();
+        OutfitDto.TryOnVisualReportVo report = jsonUtils.fromJson(
+                job.getVisualReport(), OutfitDto.TryOnVisualReportVo.class, null);
+        if (report != null && report.getPieces() != null) {
+            for (OutfitDto.VisualPieceFeatureVo piece : report.getPieces()) {
+                if (piece != null && piece.getItemId() != null && piece.getItemId() > 0
+                        && !syncedItemIds.contains(piece.getItemId())) {
+                    syncedItemIds.add(piece.getItemId());
+                }
+            }
+        }
+        return outfitRecommendationService.applyTryOnCover(
+                userId,
+                planId,
+                job.getPreviewImageUrl(),
+                job.getPlanId(),
+                syncedItemIds,
+                job.getPlanThemeTitle()
+        );
     }
 
     public void deleteJob(Long userId, Long jobId) {

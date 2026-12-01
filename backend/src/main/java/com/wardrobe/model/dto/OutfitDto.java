@@ -76,6 +76,35 @@ public class OutfitDto {
     }
 
     @Data
+    public static class RemixItemInput {
+        /** Optional owned wardrobe item ID (when mixing owned pieces alongside cutout drafts) */
+        private Long existingWardrobeItemId;
+        private String name;
+        private String category;
+        private String subCategory;
+        private String color;
+        private String colorHex;
+        private List<String> seasons;
+        private List<String> styleTags;
+        private String material;
+        private String svgType;
+        private String processedImageUrl;
+        private String originalImageUrl;
+        private String searchKeywords;
+        private String remark;
+    }
+
+    @Data
+    public static class CreateRemixPlanRequest {
+        private String themeTitle;
+        private String sceneTag;
+        private String sourceLabel;
+        private String sourceImageUrl;
+        private String aiReasoning;
+        private List<RemixItemInput> items;
+    }
+
+    @Data
     public static class TryOnRequest {
         private String stylePreset;       // studio_white | street_shanghai | magazine_editorial | window_light
         private String customPrompt;

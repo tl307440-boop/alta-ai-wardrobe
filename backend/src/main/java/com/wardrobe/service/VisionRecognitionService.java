@@ -155,7 +155,11 @@ public class VisionRecognitionService {
         }
 
         List<WardrobeItem> userWardrobe = wardrobeItemMapper.selectList(
-                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+                new LambdaQueryWrapper<WardrobeItem>()
+                        .eq(WardrobeItem::getUserId, userId)
+                        .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                .or()
+                                .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
         List<VisionDto.DetectedItem> items = new ArrayList<>();
         JsonNode arr = json.path("items");
         if (arr.isArray()) {
@@ -763,7 +767,11 @@ public class VisionRecognitionService {
                                                                BigDecimal budgetLimit) {
         BigDecimal budget = budgetLimit != null ? budgetLimit : new BigDecimal("300");
         List<WardrobeItem> userWardrobe = wardrobeItemMapper.selectList(
-                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+                new LambdaQueryWrapper<WardrobeItem>()
+                        .eq(WardrobeItem::getUserId, userId)
+                        .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                .or()
+                                .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
 
         boolean usedRealLlm = false;
         String overallStyle = "日常氛围穿搭";
@@ -840,7 +848,11 @@ public class VisionRecognitionService {
                                                              String userQuery, BigDecimal budgetLimit) {
         BigDecimal budget = budgetLimit != null ? budgetLimit : new BigDecimal("300");
         List<WardrobeItem> userWardrobe = wardrobeItemMapper.selectList(
-                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+                new LambdaQueryWrapper<WardrobeItem>()
+                        .eq(WardrobeItem::getUserId, userId)
+                        .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                .or()
+                                .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
 
         String inspirationUrl = null;
         boolean usedRealLlm = false;

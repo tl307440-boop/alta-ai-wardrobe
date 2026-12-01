@@ -185,7 +185,11 @@ public class CommunityService {
         }
 
         List<WardrobeItem> viewerWardrobe = wardrobeItemMapper.selectList(
-                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+                new LambdaQueryWrapper<WardrobeItem>()
+                        .eq(WardrobeItem::getUserId, userId)
+                        .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                .or()
+                                .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
 
         int total = matched.size();
         int safeOffset = Math.max(0, offset);
@@ -247,7 +251,11 @@ public class CommunityService {
             return Integer.compare(sb, sa);
         });
         List<WardrobeItem> viewerWardrobe = wardrobeItemMapper.selectList(
-                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+                new LambdaQueryWrapper<WardrobeItem>()
+                        .eq(WardrobeItem::getUserId, userId)
+                        .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                .or()
+                                .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
 
         List<CommunityDto.PostSummaryVo> related = others.stream()
                 .limit(4)
@@ -423,7 +431,11 @@ public class CommunityService {
 
         UserPreference pref = preferenceService.getOrCreateEntity(userId);
         List<WardrobeItem> viewerWardrobe = wardrobeItemMapper.selectList(
-                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+                new LambdaQueryWrapper<WardrobeItem>()
+                        .eq(WardrobeItem::getUserId, userId)
+                        .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                .or()
+                                .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
 
         int inserted = 0;
         int updated = 0;
@@ -607,7 +619,11 @@ public class CommunityService {
     public CommunityDto.BreakdownVo breakdownPost(Long userId, Long postId, boolean force, BigDecimal budgetLimit) {
         CommunityPost post = requirePublishedPost(postId);
         List<WardrobeItem> viewerWardrobe = wardrobeItemMapper.selectList(
-                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+                new LambdaQueryWrapper<WardrobeItem>()
+                        .eq(WardrobeItem::getUserId, userId)
+                        .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                .or()
+                                .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
 
         List<CommunityDto.WornItemVo> existing = parseWornItems(post.getWornItemsJson());
         if (!force && !existing.isEmpty()) {
@@ -805,7 +821,11 @@ public class CommunityService {
     public List<CommunityDto.OutfitFormulaVo> listFormulas(Long userId, Integer temp) {
         int currentTemp = temp != null ? temp : 19;
         List<WardrobeItem> wardrobe = wardrobeItemMapper.selectList(
-                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, userId));
+                new LambdaQueryWrapper<WardrobeItem>()
+                        .eq(WardrobeItem::getUserId, userId)
+                        .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                .or()
+                                .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
 
         List<FormulaTemplate> templates = List.of(
                 new FormulaTemplate(

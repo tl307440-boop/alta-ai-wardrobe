@@ -6,10 +6,12 @@ import { useLookbookStore } from '@/stores/lookbook';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import { useToastStore } from '@/stores/toast';
 import { computeAsymptoticProgress, resolveStageLabel } from '@/composables/useSimulatedProgress';
+import { getThumbUrl } from '@/utils/mediaThumb';
 import type { CustomStudioModel, OutfitPlanVo, TryOnJob, VisualPieceFeature } from '@/types';
 import AppIcon from './AppIcon.vue';
 import AltaProgressBar from './AltaProgressBar.vue';
 import GarmentVisual from './GarmentVisual.vue';
+import ImageLightboxModal, { type LightboxImageItem } from './ImageLightboxModal.vue';
 import SetPlanCoverButton from './SetPlanCoverButton.vue';
 
 const props = defineProps<{
@@ -390,9 +392,47 @@ function onLightboxKeydown(e: KeyboardEvent) {
   }
 }
 
+const isCrossPlanPreview = computed(
+  () => Boolean(selectedJob.value && selectedJob.value.planId && selectedJob.value.planId !== props.plan.id)
+);
+
+const hdLightboxOpen = ref(false);
+const hdLightboxIndex = ref(0);
+
+const succeededTryOnJobs = computed(() =>
+  lookbookStore.tryOnJobs.filter((j) => j.status === 'SUCCEEDED' && Boolean(j.previewImageUrl))
+);
+
+const hdLightboxImages = computed<LightboxImageItem[]>(() => {
+  const list: LightboxImageItem[] = succeededTryOnJobs.value.map((job) => ({
+    src: job.previewImageUrl!,
+    thumbSrc: getThumbUrl(job.previewImageUrl!, 360),
+    title: `${job.planThemeTitle || `方案 #${job.planId}`} · #${job.id}`,
+    subtitle: [job.modelUsed, formatShortTime(job.createdAt)].filter(Boolean).join(' · '),
+    downloadName: `alta-tryon-${job.planId}-job-${job.id}.png`,
+  }));
+  if (activePreviewUrl.value && !list.some((item) => item.src === activePreviewUrl.value)) {
+    list.unshift({
+      src: activePreviewUrl.value,
+      thumbSrc: getThumbUrl(activePreviewUrl.value, 360),
+      title: props.plan.themeTitle,
+      downloadName: `alta-tryon-${props.plan.id}.png`,
+    });
+  }
+  return list;
+});
+
+function openHdLightbox(targetUrl?: string | null) {
+  const url = targetUrl || activePreviewUrl.value;
+  if (!url) return;
+  const idx = hdLightboxImages.value.findIndex((item) => item.src === url);
+  hdLightboxIndex.value = idx >= 0 ? idx : 0;
+  hdLightboxOpen.value = true;
+}
+
 const displayPieces = computed<VisualPieceFeature[]>(() => {
   const reportPieces = selectedJob.value?.visualReport?.pieces;
-  if (reportPieces && reportPieces.length > 0 && selectedJob.value?.planId === props.plan.id) {
+  if (reportPieces && reportPieces.length > 0) {
     return reportPieces;
   }
   return (props.plan.slots || []).map((slot) => {
@@ -589,9 +629,14 @@ async function handleApplyAsCover(job: TryOnJob) {
   }
   applyingCoverId.value = job.id;
   try {
+    const crossPlan = job.planId !== props.plan.id;
     await lookbookStore.applyTryOnJobAsCover(job.id, props.plan.id);
     lookbookStore.selectedTryOnJobId = job.id;
-    toast.show('已将该生成图设为当前方案封面');
+    toast.show(
+      crossPlan
+        ? '已设为本套封面，并已同步更新本套搭配单品与首页展示'
+        : '已将该生成图设为当前方案封面并同步单品'
+    );
   } catch (e: any) {
     toast.show(e.message || '设置封面失败');
   } finally {
@@ -926,8 +971,15 @@ function downloadPreview() {
       <!-- Result Showcase -->
       <template v-if="activePreviewUrl">
         <div class="relative w-full flex flex-col items-center">
-          <div class="relative max-w-[360px] w-full aspect-[3/4] rounded-2xl bg-[#FAFAFA] overflow-hidden shadow-editorial">
-            <img :src="activePreviewUrl" :alt="plan.themeTitle" class="w-full h-full object-cover object-top" />
+          <div class="relative max-w-[360px] w-full aspect-[3/4] rounded-2xl bg-[#FAFAFA] overflow-hidden shadow-editorial group/stage">
+            <img
+              :src="getThumbUrl(activePreviewUrl, 720)"
+              :alt="plan.themeTitle"
+              decoding="async"
+              @click="openHdLightbox(activePreviewUrl)"
+              class="w-full h-full object-cover object-top cursor-zoom-in"
+              title="点击加载高清原图"
+            />
 
             <!-- Body-Zone Focus Ring & Callout when user clicks a piece below -->
             <div
@@ -956,7 +1008,15 @@ function downloadPreview() {
               />
               <button
                 type="button"
-                @click="downloadPreview"
+                @click.stop="openHdLightbox(activePreviewUrl)"
+                title="点击加载高清原图"
+                class="w-8 h-8 rounded-full bg-white/90 hover:bg-black hover:text-white text-black flex items-center justify-center shadow-sm transition"
+              >
+                <AppIcon name="maximize" :size="14" />
+              </button>
+              <button
+                type="button"
+                @click.stop="downloadPreview"
                 title="下载高清预览图"
                 class="w-8 h-8 rounded-full bg-white/90 hover:bg-black hover:text-white text-black flex items-center justify-center shadow-sm transition"
               >
@@ -967,8 +1027,18 @@ function downloadPreview() {
 
           <!-- Interactive Piece Comparison Strip ("本套单品视觉对照") -->
           <div v-if="displayPieces.length > 0" class="mt-4 w-full max-w-lg space-y-2">
-            <div class="flex items-center justify-between text-[11.5px]">
-              <span class="font-medium text-black">本套单品视觉对照</span>
+            <div class="flex items-center justify-between gap-2 text-[11.5px] flex-wrap">
+              <div class="flex items-center gap-1.5">
+                <span class="font-medium text-black">
+                  {{ isCrossPlanPreview ? '该试穿记录实穿单品对照' : '本套单品视觉对照' }}
+                </span>
+                <span
+                  v-if="isCrossPlanPreview"
+                  class="px-2 py-0.5 rounded-full bg-[#F2F2F2] text-[#444444] text-[10px]"
+                >
+                  点「设为本套封面」将同步更新方案单品
+                </span>
+              </div>
               <span class="text-[#777777]">点击单品卡片可定位模特穿着区域与细节解析</span>
             </div>
             <div class="grid grid-cols-3 sm:grid-cols-5 gap-2">
@@ -1207,8 +1277,10 @@ function downloadPreview() {
           <div class="aspect-[3/4] bg-[#F5F5F5] relative flex items-center justify-center">
             <img
               v-if="job.previewImageUrl"
-              :src="job.previewImageUrl"
+              :src="getThumbUrl(job.previewImageUrl, 240)"
               :alt="job.planThemeTitle || '试穿记录'"
+              loading="lazy"
+              decoding="async"
               class="w-full h-full object-cover object-top"
             />
             <div
@@ -1244,6 +1316,16 @@ function downloadPreview() {
                         : '样片'
               }}
             </span>
+
+            <button
+              v-if="job.previewImageUrl"
+              type="button"
+              @click.stop="openHdLightbox(job.previewImageUrl)"
+              title="查看高清大图"
+              class="absolute bottom-1.5 right-1.5 w-6 h-6 rounded-full bg-black/70 hover:bg-black text-white opacity-0 group-hover:opacity-100 flex items-center justify-center transition"
+            >
+              <AppIcon name="maximize" :size="11" />
+            </button>
 
             <button
               v-if="job.status !== 'PROCESSING' && job.status !== 'QUEUED'"
@@ -1499,5 +1581,13 @@ function downloadPreview() {
         </div>
       </div>
     </Teleport>
+
+    <!-- Site-Wide On-Demand HD Lightbox for Try-On Main Preview & History -->
+    <ImageLightboxModal
+      :open="hdLightboxOpen"
+      :images="hdLightboxImages"
+      :initial-index="hdLightboxIndex"
+      @close="hdLightboxOpen = false"
+    />
   </div>
 </template>

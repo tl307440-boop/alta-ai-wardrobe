@@ -5,6 +5,7 @@ import { communityApi, inspoApi } from '@/api/modules';
 import { useLookbookStore } from '@/stores/lookbook';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useToastStore } from '@/stores/toast';
+import { getThumbUrl } from '@/utils/mediaThumb';
 import type {
   CommunityFilters,
   CommunityPostSummary,
@@ -683,9 +684,10 @@ function markFailed(key: string) {
           >
             <img
               v-if="!failedImgs[`p-${post.id}`]"
-              :src="post.coverImageUrl"
+              :src="getThumbUrl(post.coverImageUrl, 480)"
               :alt="post.title"
               loading="lazy"
+              decoding="async"
               @error="markFailed(`p-${post.id}`)"
               class="w-full h-full object-cover object-top transition-transform duration-500 group-hover:scale-[1.03]"
             />
@@ -1093,9 +1095,10 @@ function markFailed(key: string) {
             </span>
             <img
               v-if="!failedImgs[look.id]"
-              :src="look.modelImageUrl"
+              :src="getThumbUrl(look.modelImageUrl, 480)"
               :alt="look.title"
               loading="lazy"
+              decoding="async"
               @error="markFailed(look.id)"
               class="relative z-10 w-full h-full object-cover object-top transition-transform duration-500 group-hover:scale-[1.04]"
             />

@@ -103,7 +103,11 @@ public class AuthService {
 
     private AuthDto.UserInfoVo toUserInfoVo(SysUser user) {
         Long wardrobeCount = wardrobeItemMapper.selectCount(
-                new LambdaQueryWrapper<WardrobeItem>().eq(WardrobeItem::getUserId, user.getId()));
+                new LambdaQueryWrapper<WardrobeItem>()
+                        .eq(WardrobeItem::getUserId, user.getId())
+                        .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                .or()
+                                .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
         Long historyCount = outfitHistoryMapper.selectCount(
                 new LambdaQueryWrapper<OutfitHistory>().eq(OutfitHistory::getUserId, user.getId()));
         Long favCount = outfitPlanMapper.selectCount(

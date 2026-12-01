@@ -1,7 +1,15 @@
 import { defineStore } from 'pinia';
 import { computed, reactive, ref, watch } from 'vue';
 import { outfitApi } from '@/api/modules';
-import type { CollageNode, HistoryRecord, OutfitCritiqueResult, OutfitPlanVo, TryOnJob, TryOnResult } from '@/types';
+import type {
+  CollageNode,
+  CreateRemixPlanPayload,
+  HistoryRecord,
+  OutfitCritiqueResult,
+  OutfitPlanVo,
+  TryOnJob,
+  TryOnResult,
+} from '@/types';
 import { useSimulatedProgress } from '@/composables/useSimulatedProgress';
 import { useWardrobeStore } from './wardrobe';
 import { useToastStore } from './toast';
@@ -749,6 +757,20 @@ export const useLookbookStore = defineStore('lookbook', () => {
     selectedTryOnJobId.value = null;
   }
 
+  async function createRemixPlan(payload: CreateRemixPlanPayload) {
+    loading.value = true;
+    try {
+      const plan = await outfitApi.createRemix(payload);
+      candidateQueue.value = [];
+      candidatePoolMeta.value = { total: 1, index: 1, contextKey: `remix:${plan.id}` };
+      rememberPlan(plan);
+      selectedTryOnJobId.value = null;
+      return plan;
+    } finally {
+      loading.value = false;
+    }
+  }
+
   function reset() {
     clearPollTimer();
     generatingStage.fail();
@@ -825,6 +847,7 @@ export const useLookbookStore = defineStore('lookbook', () => {
     deleteHistoryPhoto,
     checkinOotd,
     loadPlan,
+    createRemixPlan,
     reset,
   };
 });

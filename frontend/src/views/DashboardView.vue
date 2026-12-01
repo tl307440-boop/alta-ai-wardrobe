@@ -5,11 +5,13 @@ import { communityApi, inspoApi } from '@/api/modules';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
+import { getThumbUrl } from '@/utils/mediaThumb';
 import type { CollageNode, CommunityPostSummary, InspoLook, InspoLookPiece, OutfitPlanVo, PlanSlot } from '@/types';
 import AppIcon from '@/components/AppIcon.vue';
 import AltaProgressBar from '@/components/AltaProgressBar.vue';
 import CommunityPostModal from '@/components/CommunityPostModal.vue';
 import GarmentVisual from '@/components/GarmentVisual.vue';
+import ImageLightboxModal, { type LightboxImageItem } from '@/components/ImageLightboxModal.vue';
 import InspoLookModal from '@/components/InspoLookModal.vue';
 import InspoPieceModal from '@/components/InspoPieceModal.vue';
 
@@ -36,6 +38,20 @@ const activeLook = ref<InspoLook | null>(null);
 const activeLookAutoCutout = ref(false);
 const activePiece = ref<InspoLookPiece | null>(null);
 const heroView = ref<'tryon' | 'collage'>('tryon');
+const heroLightboxOpen = ref(false);
+const heroLightboxImages = computed<LightboxImageItem[]>(() =>
+  activeTryOnUrl.value
+    ? [
+        {
+          src: activeTryOnUrl.value,
+          thumbSrc: getThumbUrl(activeTryOnUrl.value, 720),
+          title: plan.value?.themeTitle || '今日穿搭全身试穿图',
+          subtitle: `${wardrobeStore.activeWeather.city} ${wardrobeStore.activeWeather.temp}°C`,
+          downloadName: `alta-today-tryon-${plan.value?.id || 'look'}.png`,
+        },
+      ]
+    : []
+);
 const wearingToday = ref(false);
 const shuffling = ref(false);
 const submittingTryOn = ref(false);
@@ -436,10 +452,22 @@ async function handleToggleInspoLike(lookId: string) {
               <!-- State A: AI Virtual Model Try-On Image -->
               <template v-if="heroView === 'tryon' && activeTryOnUrl">
                 <img
-                  :src="activeTryOnUrl"
+                  :src="getThumbUrl(activeTryOnUrl, 720)"
                   alt="今日穿搭全身试穿图"
-                  class="w-full h-full object-contain bg-[#FAFAFA]"
+                  decoding="async"
+                  @click="heroLightboxOpen = true"
+                  title="点击加载高清原图"
+                  class="w-full h-full object-contain bg-[#FAFAFA] cursor-zoom-in"
                 />
+                <button
+                  type="button"
+                  @click.stop="heroLightboxOpen = true"
+                  title="查看高清大图"
+                  class="absolute bottom-3 right-3 z-20 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/90 hover:bg-black hover:text-white border border-black/[0.08] text-[11px] font-medium text-black shadow-sm transition"
+                >
+                  <AppIcon name="maximize" :size="12" />
+                  高清大图
+                </button>
               </template>
 
               <!-- State B: Full-Outfit Composed Collage -->
@@ -642,9 +670,10 @@ async function handleToggleInspoLike(lookId: string) {
         >
           <div class="relative w-full aspect-[3/4] bg-[#F5F5F5] rounded-2xl overflow-hidden">
             <img
-              :src="post.coverImageUrl"
+              :src="getThumbUrl(post.coverImageUrl, 360)"
               :alt="post.title"
               loading="lazy"
+              decoding="async"
               class="w-full h-full object-cover object-top group-hover:scale-[1.04] transition duration-500"
             />
             <button
@@ -679,9 +708,10 @@ async function handleToggleInspoLike(lookId: string) {
         >
           <div class="relative w-full aspect-[3/4] bg-[#F5F5F5] rounded-2xl overflow-hidden">
             <img
-              :src="look.modelImageUrl"
+              :src="getThumbUrl(look.modelImageUrl, 360)"
               :alt="look.title"
               loading="lazy"
+              decoding="async"
               class="w-full h-full object-cover object-top group-hover:scale-[1.04] transition duration-500"
             />
             <button
@@ -789,6 +819,11 @@ async function handleToggleInspoLike(lookId: string) {
         activePiece = null;
         activeLook = null;
       "
+    />
+    <ImageLightboxModal
+      :open="heroLightboxOpen"
+      :images="heroLightboxImages"
+      @close="heroLightboxOpen = false"
     />
   </section>
 </template>

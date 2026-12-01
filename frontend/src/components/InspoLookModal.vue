@@ -3,6 +3,8 @@ import { computed, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
+import { useOutfitRemix, type RemixDraftCandidate } from '@/composables/useOutfitRemix';
+import { getThumbUrl } from '@/utils/mediaThumb';
 import { fetchSameOriginImageAsJpegFile, handoffImageUrlToVisionStudio } from '@/utils/outfitImageHandoff';
 import {
   disposeParsedClothesMap,
@@ -16,6 +18,7 @@ import {
 import type { InspoLook, InspoLookPiece } from '@/types';
 import AppIcon from './AppIcon.vue';
 import GarmentVisual from './GarmentVisual.vue';
+import ImageLightboxModal, { type LightboxImageItem } from './ImageLightboxModal.vue';
 
 const props = withDefaults(
   defineProps<{
@@ -36,6 +39,22 @@ const emit = defineEmits<{
 const router = useRouter();
 const lookbookStore = useLookbookStore();
 const toast = useToastStore();
+const { remixing, sendToLookbookRemix } = useOutfitRemix();
+const lookLightboxOpen = ref(false);
+
+const lookLightboxImages = computed<LightboxImageItem[]>(() =>
+  props.look?.modelImageUrl
+    ? [
+        {
+          src: props.look.modelImageUrl,
+          thumbSrc: getThumbUrl(props.look.modelImageUrl, 480),
+          title: props.look.title,
+          subtitle: `${props.look.creatorName} · ${props.look.city}`,
+          downloadName: `alta-look-${props.look.id}.jpg`,
+        },
+      ]
+    : []
+);
 
 const lookCutoutCache = new Map<string, InspoLookPiece[]>();
 
@@ -216,6 +235,44 @@ function submitComment() {
   toast.show('评论已发布');
 }
 
+async function remixLookToLookbook() {
+  if (!props.look || remixing.value || cutoutRunning.value) return;
+  const look = props.look;
+  menuOpen.value = false;
+
+  const hasCutouts = displayedPieces.value.some((p) => Boolean(p.cutoutFile || p.cropFile));
+  if (!hasCutouts) {
+    toast.show('正在先抠出造型上身单品，随后送入画板试穿…');
+    await runLookCutout();
+  }
+
+  const candidates: RemixDraftCandidate[] = displayedPieces.value.slice(0, 6).map((p) => ({
+    name: p.name,
+    category: p.category || 'top',
+    color: p.color || '米白',
+    colorHex: p.colorHex || '#EFECE6',
+    svgType: p.svgType,
+    cropFile: p.cropFile || null,
+    cutoutFile: p.cutoutFile || null,
+    processedImageUrl:
+      !p.cutoutFile && !p.cropFile && p.imageUrl && !p.imageUrl.startsWith('svg://') && !p.imageUrl.startsWith('data:')
+        ? p.imageUrl
+        : undefined,
+    searchKeywords: `${p.brand || ''} ${p.color || ''} ${p.name}`.trim(),
+    styleTags: ['灵感 Remix', look.styleTag || '日常穿搭'].filter(Boolean),
+  }));
+
+  await sendToLookbookRemix({
+    themeTitle: `灵感 Remix · ${look.title.slice(0, 22)}`,
+    sceneTag: look.styleTag || '灵感 Remix 试穿',
+    sourceLabel: `来自「${look.creatorName}」造型抠图`,
+    sourceImageUrl: look.modelImageUrl,
+    candidates,
+    targetMode: 'collage',
+    onBeforeNavigate: () => emit('close'),
+  });
+}
+
 async function restyleWithMyCloset() {
   if (!props.look || restyling.value) return;
   const look = props.look;
@@ -302,6 +359,15 @@ function markPieceFailed(key: string) {
               送入 AI 识别工作台
             </button>
             <button
+              @click="remixLookToLookbook"
+              :disabled="remixing || cutoutRunning"
+              class="w-full px-4 py-2 text-left hover:bg-[#F5F5F5] flex items-center gap-2 text-black disabled:opacity-55"
+            >
+              <AppIcon v-if="remixing" name="loader" :size="14" class="animate-spin" />
+              <AppIcon v-else name="layers" :size="14" />
+              {{ remixing ? '送入画板中…' : '抠图进画板试穿' }}
+            </button>
+            <button
               @click="restyleWithMyCloset"
               :disabled="restyling"
               class="w-full px-4 py-2 text-left hover:bg-[#F5F5F5] flex items-center gap-2 text-black disabled:opacity-55 disabled:cursor-not-allowed"
@@ -366,14 +432,25 @@ function markPieceFailed(key: string) {
 
           <!-- Center Full-Body Model Editorial Photo -->
           <div class="w-full h-full flex flex-col items-center justify-center px-20 sm:px-28 pt-10 pb-16">
-            <div class="relative w-full h-full flex items-center justify-center">
+            <div class="relative w-full h-full flex items-center justify-center group/look">
               <img
                 v-if="!modelImgFailed"
                 :src="look.modelImageUrl"
                 :alt="look.title"
                 @error="modelImgFailed = true"
-                class="max-h-full max-w-full object-contain rounded-2xl select-none"
+                @click="lookLightboxOpen = true"
+                title="点击查看高清原图"
+                class="max-h-full max-w-full object-contain rounded-2xl select-none cursor-zoom-in"
               />
+              <button
+                v-if="!modelImgFailed"
+                type="button"
+                @click.stop="lookLightboxOpen = true"
+                title="查看高清大图"
+                class="opacity-0 group-hover/look:opacity-100 focus:opacity-100 absolute top-2 right-2 w-8 h-8 rounded-full bg-black/70 hover:bg-black text-white flex items-center justify-center shadow-sm transition"
+              >
+                <AppIcon name="maximize" :size="13" />
+              </button>
               <div
                 v-else
                 class="w-60 h-80 rounded-3xl bg-[#F5F5F5] flex flex-col items-center justify-center p-8 gap-3"
@@ -452,18 +529,33 @@ function markPieceFailed(key: string) {
             </button>
 
             <button
-              @click="restyleWithMyCloset"
-              :disabled="restyling"
-              class="flex flex-col items-center gap-1 group focus:outline-none disabled:opacity-70 disabled:cursor-not-allowed"
-              title="用我的衣橱复刻此造型"
+              @click="remixLookToLookbook"
+              :disabled="remixing || cutoutRunning"
+              class="flex flex-col items-center gap-1 group focus:outline-none disabled:opacity-70"
+              title="抠图进画板试穿 (Remix)"
             >
               <span
                 class="w-10 h-10 rounded-full bg-black text-white hover:bg-[#262626] shadow-card flex items-center justify-center transition group-active:scale-90"
               >
+                <AppIcon v-if="remixing" name="loader" :size="17" class="animate-spin" />
+                <AppIcon v-else name="layers" :size="17" />
+              </span>
+              <span class="text-[10.5px] font-medium text-black">{{ remixing ? '送入中' : '画板试穿' }}</span>
+            </button>
+
+            <button
+              @click="restyleWithMyCloset"
+              :disabled="restyling || remixing"
+              class="flex flex-col items-center gap-1 group focus:outline-none disabled:opacity-70 disabled:cursor-not-allowed"
+              title="用我的衣橱复刻此造型"
+            >
+              <span
+                class="w-10 h-10 rounded-full bg-white/95 text-black hover:bg-[#F5F5F5] border border-black/[0.12] shadow-card flex items-center justify-center transition group-active:scale-90"
+              >
                 <AppIcon v-if="restyling" name="loader" :size="17" class="animate-spin" />
                 <AppIcon v-else name="refresh" :size="17" />
               </span>
-              <span class="text-[11.5px] font-mono text-black">{{ restyling ? '匹配中' : look.restylesCount }}</span>
+              <span class="text-[11px] font-mono text-black">{{ restyling ? '匹配中' : look.restylesCount }}</span>
             </button>
           </div>
         </div>
@@ -506,6 +598,12 @@ function markPieceFailed(key: string) {
       </div>
     </div>
   </transition>
+
+  <ImageLightboxModal
+    :open="lookLightboxOpen"
+    :images="lookLightboxImages"
+    @close="lookLightboxOpen = false"
+  />
 </template>
 
 <style scoped>

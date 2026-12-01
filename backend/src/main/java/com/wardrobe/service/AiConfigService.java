@@ -1,22 +1,44 @@
 package com.wardrobe.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.wardrobe.common.JsonUtils;
 import com.wardrobe.mapper.UserAiConfigMapper;
 import com.wardrobe.model.dto.AiConfigDto;
 import com.wardrobe.model.entity.UserAiConfig;
 import com.wardrobe.security.AiKeyCryptoService;
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 
 @Service
 @RequiredArgsConstructor
 public class AiConfigService {
     private final UserAiConfigMapper aiConfigMapper;
     private final AiKeyCryptoService cryptoService;
+    private final JsonUtils jsonUtils;
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class StoredProviderProfile {
+        private String providerName;
+        private String baseUrl;
+        private String apiKeyEncrypted;
+        private String apiKeyMasked;
+        private String chatModel;
+        private String visionModel;
+        private String imageModel;
+    }
 
     @Value("${app.ai.default-base-url:https://dashscope.aliyuncs.com/compatible-mode/v1}")
     private String defaultBaseUrl;
@@ -95,6 +117,7 @@ public class AiConfigService {
                     .vtonApiKeyMasked("")
                     .vtonKeyReusesMain(defaultIsDashScope && serverDefaultAvailable)
                     .vtonPublicBaseUrl("")
+                    .providerProfiles(Collections.emptyMap())
                     .updatedAt(null)
                     .build();
         }
@@ -138,6 +161,9 @@ public class AiConfigService {
                 && ((hasImageKey) || imageKeyReusesMain || imageKeyReusesVision)
                 && imgModel != null && !imgModel.isBlank();
 
+        Map<String, StoredProviderProfile> storedProfiles = loadProviderProfiles(entity);
+        Map<String, AiConfigDto.ProviderProfileVo> publicProfiles = toPublicProviderProfiles(storedProfiles);
+
         return AiConfigDto.ConfigVo.builder()
                 .providerName(entity.getProviderName())
                 .baseUrl(entity.getBaseUrl())
@@ -169,6 +195,7 @@ public class AiConfigService {
                 .vtonApiKeyMasked(hasVtonKey ? entity.getVtonApiKeyMasked() : "")
                 .vtonKeyReusesMain(vtonKeyReusesMain)
                 .vtonPublicBaseUrl(entity.getVtonPublicBaseUrl() != null ? entity.getVtonPublicBaseUrl() : "")
+                .providerProfiles(publicProfiles)
                 .updatedAt(entity.getUpdatedAt())
                 .build();
     }
@@ -182,23 +209,86 @@ public class AiConfigService {
             entity.setUserId(userId);
         }
 
-        entity.setProviderName(req.getProviderName() != null && !req.getProviderName().isBlank()
-                ? req.getProviderName().trim() : "custom");
-        entity.setBaseUrl(trimTrailingSlash(req.getBaseUrl().trim()));
-        entity.setVisionModel(req.getVisionModel().trim());
-        entity.setChatModel(req.getChatModel().trim());
-        entity.setImageModel(req.getImageModel() != null && !req.getImageModel().isBlank()
-                ? req.getImageModel().trim() : defaultImageModel);
+        // Load existing per-provider encrypted vault (automatically bootstrapping legacy top-level config)
+        Map<String, StoredProviderProfile> profiles = isNew ? new LinkedHashMap<>() : loadProviderProfiles(entity);
+        String previousProvider = normalizeProviderKey(entity.getProviderName());
+        String targetProvider = normalizeProviderKey(req.getProviderName());
+
+        // Snapshot previous active provider before switching so nothing is ever lost
+        if (!isNew && !previousProvider.isBlank() && !previousProvider.equals(targetProvider)) {
+            StoredProviderProfile prev = profiles.getOrDefault(previousProvider, new StoredProviderProfile());
+            prev.setProviderName(previousProvider);
+            if (entity.getBaseUrl() != null && !entity.getBaseUrl().isBlank()) {
+                prev.setBaseUrl(trimTrailingSlash(entity.getBaseUrl()));
+            }
+            if (entity.getApiKeyEncrypted() != null && !entity.getApiKeyEncrypted().isBlank()) {
+                prev.setApiKeyEncrypted(entity.getApiKeyEncrypted());
+                prev.setApiKeyMasked(entity.getApiKeyMasked());
+            }
+            if (entity.getChatModel() != null && !entity.getChatModel().isBlank()) {
+                prev.setChatModel(entity.getChatModel().trim());
+            }
+            if (entity.getVisionModel() != null && !entity.getVisionModel().isBlank()) {
+                prev.setVisionModel(entity.getVisionModel().trim());
+            }
+            if (entity.getImageModel() != null && !entity.getImageModel().isBlank()) {
+                prev.setImageModel(entity.getImageModel().trim());
+            }
+            profiles.put(previousProvider, prev);
+        }
+
+        String normalizedBaseUrl = trimTrailingSlash(req.getBaseUrl().trim());
+        String normalizedVisionModel = req.getVisionModel().trim();
+        String normalizedChatModel = req.getChatModel().trim();
+        String normalizedImageModel = req.getImageModel() != null && !req.getImageModel().isBlank()
+                ? req.getImageModel().trim() : defaultImageModel;
+
+        entity.setProviderName(targetProvider);
+        entity.setBaseUrl(normalizedBaseUrl);
+        entity.setVisionModel(normalizedVisionModel);
+        entity.setChatModel(normalizedChatModel);
+        entity.setImageModel(normalizedImageModel);
         entity.setEnabled(Boolean.FALSE.equals(req.getEnabled()) ? 0 : 1);
+
+        StoredProviderProfile targetProfile = profiles.getOrDefault(targetProvider, new StoredProviderProfile());
+        targetProfile.setProviderName(targetProvider);
+        targetProfile.setBaseUrl(normalizedBaseUrl);
+        targetProfile.setChatModel(normalizedChatModel);
+        targetProfile.setVisionModel(normalizedVisionModel);
+        targetProfile.setImageModel(normalizedImageModel);
 
         if (Boolean.TRUE.equals(req.getClearApiKey())) {
             entity.setApiKeyEncrypted(null);
             entity.setApiKeyMasked(null);
+            targetProfile.setApiKeyEncrypted(null);
+            targetProfile.setApiKeyMasked(null);
         } else if (req.getApiKey() != null && !req.getApiKey().isBlank()) {
             String rawKey = req.getApiKey().trim();
-            entity.setApiKeyEncrypted(cryptoService.encrypt(rawKey));
-            entity.setApiKeyMasked(cryptoService.mask(rawKey));
+            String enc = cryptoService.encrypt(rawKey);
+            String masked = cryptoService.mask(rawKey);
+            entity.setApiKeyEncrypted(enc);
+            entity.setApiKeyMasked(masked);
+            targetProfile.setApiKeyEncrypted(enc);
+            targetProfile.setApiKeyMasked(masked);
+        } else if (!previousProvider.equals(targetProvider)) {
+            // Switched provider without typing a new key: restore target provider's saved key (or null if never configured)
+            // Never carry previous provider's key across to a different provider!
+            if (targetProfile.getApiKeyEncrypted() != null && !targetProfile.getApiKeyEncrypted().isBlank()) {
+                entity.setApiKeyEncrypted(targetProfile.getApiKeyEncrypted());
+                entity.setApiKeyMasked(targetProfile.getApiKeyMasked());
+            } else {
+                entity.setApiKeyEncrypted(null);
+                entity.setApiKeyMasked(null);
+            }
+        } else {
+            // Same provider saved without changing key: keep existing encrypted key synced inside vault
+            if (entity.getApiKeyEncrypted() != null && !entity.getApiKeyEncrypted().isBlank()) {
+                targetProfile.setApiKeyEncrypted(entity.getApiKeyEncrypted());
+                targetProfile.setApiKeyMasked(entity.getApiKeyMasked());
+            }
         }
+        profiles.put(targetProvider, targetProfile);
+        entity.setProviderProfilesJson(jsonUtils.toJson(profiles));
 
         if (req.getVisionBaseUrl() != null) {
             String vb = trimTrailingSlash(req.getVisionBaseUrl());
@@ -482,6 +572,119 @@ public class AiConfigService {
 
     public static String normalizeVtonModel(String raw) {
         return com.wardrobe.service.client.DashScopeVtonClient.normalizeModel(raw);
+    }
+
+    public String resolveSavedMainKeyForTest(Long userId,
+                                             String requestedProvider,
+                                             String requestedBaseUrl,
+                                             ResolvedAiCredentials activeCreds) {
+        UserAiConfig entity = aiConfigMapper.selectOne(
+                new LambdaQueryWrapper<UserAiConfig>().eq(UserAiConfig::getUserId, userId));
+        if (entity != null) {
+            Map<String, StoredProviderProfile> profiles = loadProviderProfiles(entity);
+            if (requestedProvider != null && !requestedProvider.isBlank()) {
+                String pKey = normalizeProviderKey(requestedProvider);
+                StoredProviderProfile profile = profiles.get(pKey);
+                if (profile != null && profile.getApiKeyEncrypted() != null && !profile.getApiKeyEncrypted().isBlank()) {
+                    if (requestedBaseUrl == null || requestedBaseUrl.isBlank()
+                            || profile.getBaseUrl() == null || profile.getBaseUrl().isBlank()
+                            || sameEndpoint(requestedBaseUrl, profile.getBaseUrl())) {
+                        String decrypted = cryptoService.decrypt(profile.getApiKeyEncrypted());
+                        if (decrypted != null && !decrypted.isBlank()) {
+                            return decrypted;
+                        }
+                    }
+                }
+                // If user explicitly switched to a different provider with no saved key, never fall back to another host's key
+                String activeProvider = normalizeProviderKey(entity.getProviderName());
+                if (!pKey.equals(activeProvider)
+                        && (requestedBaseUrl == null || !sameEndpoint(requestedBaseUrl, activeCreds.baseUrl()))) {
+                    return null;
+                }
+            }
+            if (requestedBaseUrl != null && !requestedBaseUrl.isBlank()) {
+                for (StoredProviderProfile profile : profiles.values()) {
+                    if (profile != null && profile.getApiKeyEncrypted() != null && !profile.getApiKeyEncrypted().isBlank()
+                            && sameEndpoint(requestedBaseUrl, profile.getBaseUrl())) {
+                        String decrypted = cryptoService.decrypt(profile.getApiKeyEncrypted());
+                        if (decrypted != null && !decrypted.isBlank()) {
+                            return decrypted;
+                        }
+                    }
+                }
+            }
+        }
+        if (requestedBaseUrl == null || requestedBaseUrl.isBlank()
+                || sameEndpoint(requestedBaseUrl, activeCreds.baseUrl())) {
+            return activeCreds.apiKey();
+        }
+        return null;
+    }
+
+    private Map<String, StoredProviderProfile> loadProviderProfiles(UserAiConfig entity) {
+        Map<String, StoredProviderProfile> result = new LinkedHashMap<>();
+        if (entity == null) {
+            return result;
+        }
+        if (entity.getProviderProfilesJson() != null && !entity.getProviderProfilesJson().isBlank()) {
+            Map<String, StoredProviderProfile> parsed = jsonUtils.fromJson(
+                    entity.getProviderProfilesJson(),
+                    new TypeReference<LinkedHashMap<String, StoredProviderProfile>>() {},
+                    null);
+            if (parsed != null) {
+                parsed.forEach((k, v) -> {
+                    if (k != null && !k.isBlank() && v != null) {
+                        String normKey = normalizeProviderKey(k);
+                        v.setProviderName(normKey);
+                        result.put(normKey, v);
+                    }
+                });
+            }
+        }
+        String activeKey = normalizeProviderKey(entity.getProviderName());
+        if (!activeKey.isBlank() && !result.containsKey(activeKey)
+                && entity.getBaseUrl() != null && !entity.getBaseUrl().isBlank()) {
+            result.put(activeKey, new StoredProviderProfile(
+                    activeKey,
+                    trimTrailingSlash(entity.getBaseUrl()),
+                    entity.getApiKeyEncrypted(),
+                    entity.getApiKeyMasked(),
+                    entity.getChatModel(),
+                    entity.getVisionModel(),
+                    entity.getImageModel() != null && !entity.getImageModel().isBlank()
+                            ? entity.getImageModel() : defaultImageModel
+            ));
+        }
+        return result;
+    }
+
+    private Map<String, AiConfigDto.ProviderProfileVo> toPublicProviderProfiles(
+            Map<String, StoredProviderProfile> stored) {
+        if (stored == null || stored.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<String, AiConfigDto.ProviderProfileVo> out = new LinkedHashMap<>();
+        stored.forEach((key, profile) -> {
+            if (key == null || profile == null) return;
+            boolean hasKey = profile.getApiKeyEncrypted() != null && !profile.getApiKeyEncrypted().isBlank();
+            out.put(key, AiConfigDto.ProviderProfileVo.builder()
+                    .providerName(key)
+                    .baseUrl(trimTrailingSlash(profile.getBaseUrl()))
+                    .hasApiKey(hasKey)
+                    .apiKeyMasked(hasKey && profile.getApiKeyMasked() != null ? profile.getApiKeyMasked() : "")
+                    .chatModel(profile.getChatModel() != null ? profile.getChatModel() : "")
+                    .visionModel(profile.getVisionModel() != null ? profile.getVisionModel() : "")
+                    .imageModel(profile.getImageModel() != null ? profile.getImageModel() : defaultImageModel)
+                    .build());
+        });
+        return out;
+    }
+
+    private static String normalizeProviderKey(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "custom";
+        }
+        return raw.trim().toLowerCase(Locale.ROOT);
     }
 
     public static String trimTrailingSlash(String url) {

@@ -7,10 +7,12 @@ import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
 import { useSimulatedProgress } from '@/composables/useSimulatedProgress';
 import { handoffImageUrlToVisionStudio } from '@/utils/outfitImageHandoff';
+import { getThumbUrl } from '@/utils/mediaThumb';
 import type { OutfitPlanVo } from '@/types';
 import AppIcon from '@/components/AppIcon.vue';
 import AltaProgressBar from '@/components/AltaProgressBar.vue';
 import GarmentVisual from '@/components/GarmentVisual.vue';
+import ImageLightboxModal, { type LightboxImageItem } from '@/components/ImageLightboxModal.vue';
 
 defineOptions({ name: 'CalendarView' });
 
@@ -23,6 +25,25 @@ const toast = useToastStore();
 const subTab = ref<'calendar' | 'favorites'>(route.query.tab === 'favorites' ? 'favorites' : 'calendar');
 const calendarMode = ref<'photo' | 'palette'>('photo');
 const handingOffOotd = ref(false);
+const ootdLightboxOpen = ref(false);
+const ootdLightboxImages = computed<LightboxImageItem[]>(() => {
+  const photos = lookbookStore.history
+    .filter((h) => Boolean(h.ootdPhotoUrl))
+    .map((h) => ({
+      src: h.ootdPhotoUrl!,
+      thumbSrc: getThumbUrl(h.ootdPhotoUrl!, 480),
+      title: `${h.wearDate} · ${h.themeTitle}`,
+      subtitle: [h.weatherInfo, h.sceneTag].filter(Boolean).join(' · '),
+      downloadName: `alta-ootd-${h.wearDate}.jpg`,
+    }));
+  return photos;
+});
+const ootdLightboxIndex = computed(() => {
+  const cur = selectedRecord.value?.ootdPhotoUrl;
+  if (!cur) return 0;
+  const idx = ootdLightboxImages.value.findIndex((i) => i.src === cur);
+  return idx >= 0 ? idx : 0;
+});
 
 async function extractOotdGarments() {
   const rec = selectedRecord.value;
@@ -515,8 +536,10 @@ function openLookInEngine(plan: OutfitPlanVo) {
               <!-- Real OOTD Photo Wall Tile -->
               <template v-if="cell.record?.ootdPhotoUrl && calendarMode === 'photo'">
                 <img
-                  :src="cell.record.ootdPhotoUrl"
+                  :src="getThumbUrl(cell.record.ootdPhotoUrl, 240)"
                   :alt="cell.record.themeTitle"
+                  loading="lazy"
+                  decoding="async"
                   class="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-300"
                 />
                 <div class="absolute inset-0 bg-gradient-to-b from-black/35 via-transparent to-black/25 pointer-events-none" />
@@ -602,13 +625,24 @@ function openLookInEngine(plan: OutfitPlanVo) {
           <div v-if="selectedRecord.ootdPhotoUrl" class="space-y-2.5">
             <div class="relative rounded-2xl overflow-hidden bg-[#F5F5F5] border border-black/[0.06]">
               <img
-                :src="selectedRecord.ootdPhotoUrl"
+                :src="getThumbUrl(selectedRecord.ootdPhotoUrl, 720)"
                 :alt="selectedRecord.themeTitle"
-                class="w-full max-h-[340px] object-cover"
+                decoding="async"
+                @click="ootdLightboxOpen = true"
+                title="点击查看高清原图"
+                class="w-full max-h-[340px] object-cover cursor-zoom-in"
               />
               <span class="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-black/70 backdrop-blur text-white font-mono text-[10.5px]">
                 REAL OOTD
               </span>
+              <button
+                type="button"
+                @click.stop="ootdLightboxOpen = true"
+                title="查看高清大图"
+                class="absolute top-3 right-3 w-8 h-8 rounded-full bg-white/90 hover:bg-black hover:text-white text-black flex items-center justify-center shadow-sm transition"
+              >
+                <AppIcon name="maximize" :size="13" />
+              </button>
             </div>
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-2">
@@ -1006,5 +1040,12 @@ function openLookInEngine(plan: OutfitPlanVo) {
         暂无收藏的穿搭方案
       </div>
     </div>
+
+    <ImageLightboxModal
+      :open="ootdLightboxOpen"
+      :images="ootdLightboxImages"
+      :initial-index="ootdLightboxIndex"
+      @close="ootdLightboxOpen = false"
+    />
   </section>
 </template>
