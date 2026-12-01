@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "ALTA · 智搭小红书穿搭同步助手",
+  "version": "1.0.0",
+  "description": "在浏览小红书 / Rednote 穿搭页面时，一键将当前页面或当前笔记高清实拍穿搭同步到本地 ALTA 智搭衣橱。",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": [
+    "https://www.xiaohongshu.com/*",
+    "https://www.rednote.com/*",
+    "http://localhost:8080/*",
+    "http://localhost:5173/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "同步本页穿搭到 ALTA"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.xiaohongshu.com/*", "https://www.rednote.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

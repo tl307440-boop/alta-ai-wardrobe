@@ -86,6 +86,7 @@ function safeImageUrlForStorage(url?: string | null): string {
 export const useVisionStore = defineStore('vision', () => {
   const scanMode = ref<'item' | 'inspiration'>('item');
   const selectedFile = ref<File | null>(null);
+  const pendingIncomingFile = ref<File | null>(null);
   const savingItem = ref(false);
   const cutoutEngineMode = ref<CutoutEngineMode>('auto');
   const autoFlatLayEnabled = ref(false);
@@ -256,6 +257,17 @@ export const useVisionStore = defineStore('vision', () => {
     }
   }
 
+  function handoffFileForItemScan(file: File) {
+    pendingIncomingFile.value = file;
+    scanMode.value = 'item';
+  }
+
+  function consumePendingIncomingFile(): File | null {
+    const f = pendingIncomingFile.value;
+    pendingIncomingFile.value = null;
+    return f;
+  }
+
   function clearDraft() {
     hasRestoredDraft.value = false;
     try {
@@ -364,6 +376,7 @@ export const useVisionStore = defineStore('vision', () => {
   return {
     scanMode,
     selectedFile,
+    pendingIncomingFile,
     savingItem,
     cutoutEngineMode,
     autoFlatLayEnabled,
@@ -375,6 +388,8 @@ export const useVisionStore = defineStore('vision', () => {
     scanProgress,
     flatLayProgress,
     inspoProgress,
+    handoffFileForItemScan,
+    consumePendingIncomingFile,
     saveDraftToSession,
     restoreDraftFromSession,
     clearDraft,

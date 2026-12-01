@@ -5,6 +5,17 @@ import type {
   AiTestResult,
   AuthResponse,
   CollageNode,
+  CommunityBatchIngestPayload,
+  CommunityBatchIngestResult,
+  CommunityBreakdownResult,
+  CommunityComment,
+  CommunityCreatePayload,
+  CommunityFeedResponse,
+  CommunityFilters,
+  CommunityLikeToggle,
+  CommunityPostDetail,
+  CommunityRestyleResult,
+  CommunitySyncStatus,
   CustomStudioModel,
   FlatLayReconstructResult,
   HistoryRecord,
@@ -15,6 +26,7 @@ import type {
   ItemRecognitionResult,
   ItemsDetectionResult,
   OutfitCritiqueResult,
+  OutfitFormula,
   StoredItemImage,
   OutfitPlanVo,
   PreferenceAnalytics,
@@ -337,4 +349,53 @@ export const inspoApi = {
     unwrap<InspoFeedResponse>(http.get('/inspo/feed', { params })),
   toggleLike: (lookId: string) =>
     unwrap<InspoLikeToggle>(http.post(`/inspo/looks/${encodeURIComponent(lookId)}/like`)),
+};
+
+export const communityApi = {
+  filters: () => unwrap<CommunityFilters>(http.get('/community/filters')),
+  posts: (params?: {
+    heightMin?: number;
+    heightMax?: number;
+    bodyShape?: string;
+    colorSeason?: string;
+    scene?: string;
+    sourceType?: string;
+    temp?: number;
+    tag?: string;
+    q?: string;
+    likedOnly?: boolean;
+    mineOnly?: boolean;
+    sort?: string;
+    offset?: number;
+    limit?: number;
+  }) => unwrap<CommunityFeedResponse>(http.get('/community/posts', { params })),
+  detail: (id: number) => unwrap<CommunityPostDetail>(http.get(`/community/posts/${id}`)),
+  createMultipart: (file: File | null, payload: CommunityCreatePayload) => {
+    const fd = new FormData();
+    if (file) fd.append('file', file);
+    fd.append('payload', JSON.stringify(payload));
+    return unwrap<CommunityPostDetail>(
+      http.post('/community/posts', fd, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      })
+    );
+  },
+  createFromSource: (payload: CommunityCreatePayload) =>
+    unwrap<CommunityPostDetail>(http.post('/community/posts/from-source', payload)),
+  deletePost: (id: number) => unwrap<void>(http.delete(`/community/posts/${id}`)),
+  toggleLike: (id: number) => unwrap<CommunityLikeToggle>(http.post(`/community/posts/${id}/like`)),
+  addComment: (id: number, content: string) =>
+    unwrap<CommunityComment>(http.post(`/community/posts/${id}/comments`, { content })),
+  deleteComment: (commentId: number) => unwrap<void>(http.delete(`/community/comments/${commentId}`)),
+  restyle: (id: number) => unwrap<CommunityRestyleResult>(http.post(`/community/posts/${id}/restyle`)),
+  formulas: (temp?: number) =>
+    unwrap<OutfitFormula[]>(http.get('/community/formulas', { params: temp != null ? { temp } : undefined })),
+  ingest: (payload: CommunityBatchIngestPayload) =>
+    unwrap<CommunityBatchIngestResult>(http.post('/community/ingest', payload, { timeout: 60000 })),
+  syncStatus: () => unwrap<CommunitySyncStatus>(http.get('/community/sync-status')),
+  breakdown: (id: number, params?: { force?: boolean; budgetLimit?: number }) =>
+    unwrap<CommunityBreakdownResult>(
+      http.post(`/community/posts/${id}/breakdown`, null, { params, timeout: 90000 })
+    ),
+  clearSynced: () => unwrap<{ removed: number }>(http.delete('/community/posts/synced')),
 };

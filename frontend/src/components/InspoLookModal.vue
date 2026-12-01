@@ -1,15 +1,31 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
+import { fetchSameOriginImageAsJpegFile, handoffImageUrlToVisionStudio } from '@/utils/outfitImageHandoff';
+import {
+  disposeParsedClothesMap,
+  extractDiscoveredGarment,
+  parseClothesSemanticMap,
+  planGarmentsFromSemanticMap,
+  preloadSegFormerSession,
+  type DiscoveredGarmentResult,
+  type ParsedClothesMap,
+} from '@/utils/segformer';
 import type { InspoLook, InspoLookPiece } from '@/types';
 import AppIcon from './AppIcon.vue';
 import GarmentVisual from './GarmentVisual.vue';
 
-const props = defineProps<{
-  look: InspoLook | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    look: InspoLook | null;
+    autoCutout?: boolean;
+  }>(),
+  {
+    autoCutout: false,
+  }
+);
 
 const emit = defineEmits<{
   (e: 'close'): void;
@@ -21,6 +37,8 @@ const router = useRouter();
 const lookbookStore = useLookbookStore();
 const toast = useToastStore();
 
+const lookCutoutCache = new Map<string, InspoLookPiece[]>();
+
 const menuOpen = ref(false);
 const commentsOpen = ref(false);
 const commentInput = ref('');
@@ -28,15 +46,164 @@ const localComments = ref<string[]>([]);
 const failedPieceImgs = ref<Record<string, boolean>>({});
 const modelImgFailed = ref(false);
 const restyling = ref(false);
+const cutoutRunning = ref(false);
+const handingOff = ref(false);
+const mergedPieces = ref<InspoLookPiece[]>([]);
+
+let lookRunId = 0;
+
+const displayedPieces = computed(() =>
+  mergedPieces.value.length > 0 ? mergedPieces.value : (props.look?.pieces || [])
+);
+
+function slotLabelForCat(cat: string): string {
+  switch (cat) {
+    case 'outerwear':
+      return '外套';
+    case 'top':
+      return '上衣';
+    case 'dress':
+      return '连衣裙';
+    case 'bottom':
+      return '下装';
+    case 'shoes':
+      return '鞋履';
+    case 'bag':
+      return '包袋';
+    default:
+      return '配饰';
+  }
+}
+
+function compatibleCat(segCat: string, pieceCat: string): boolean {
+  if (segCat === pieceCat) return true;
+  if ((segCat === 'top' || segCat === 'outerwear') && (pieceCat === 'top' || pieceCat === 'outerwear')) return true;
+  if (segCat === 'dress' && (pieceCat === 'top' || pieceCat === 'bottom')) return true;
+  if ((segCat === 'bag' || segCat === 'accessory') && (pieceCat === 'bag' || pieceCat === 'accessory')) return true;
+  return false;
+}
+
+async function runLookCutout() {
+  const look = props.look;
+  if (!look || cutoutRunning.value) return;
+  if (lookCutoutCache.has(look.id)) {
+    mergedPieces.value = [...lookCutoutCache.get(look.id)!];
+    toast.show('已显示该造型的本地抠图单品');
+    return;
+  }
+
+  const runId = ++lookRunId;
+  cutoutRunning.value = true;
+  let parsed: ParsedClothesMap | null = null;
+  try {
+    const file = await fetchSameOriginImageAsJpegFile(look.modelImageUrl, `look-${look.id}`);
+    if (runId !== lookRunId) return;
+    parsed = await parseClothesSemanticMap(file, 60000);
+    if (runId !== lookRunId) return;
+    const specs = planGarmentsFromSemanticMap(parsed);
+    const extracted: DiscoveredGarmentResult[] = [];
+    for (const spec of specs) {
+      if (runId !== lookRunId) break;
+      const item = await extractDiscoveredGarment(parsed, spec, `look-${look.id}`);
+      if (item) extracted.push(item);
+    }
+    if (runId !== lookRunId) return;
+
+    const usedIdx = new Set<number>();
+    const nextPieces: InspoLookPiece[] = (look.pieces || []).map((orig) => {
+      const idx = extracted.findIndex((seg, i) => !usedIdx.has(i) && compatibleCat(seg.category, orig.category));
+      if (idx >= 0) {
+        usedIdx.add(idx);
+        const seg = extracted[idx];
+        return {
+          ...orig,
+          imageUrl: seg.cutoutDataUrl,
+          cutoutFile: seg.cutoutFile,
+          cropFile: seg.cropFile,
+          bbox: seg.bbox,
+          color: orig.color || seg.color,
+          colorHex: orig.colorHex || seg.colorHex,
+        };
+      }
+      return { ...orig };
+    });
+
+    extracted.forEach((seg, i) => {
+      if (usedIdx.has(i)) return;
+      nextPieces.push({
+        id: `seg-${look.id}-${i}`,
+        brand: look.creatorName || 'ALTA 严选',
+        name: seg.name,
+        category: seg.category,
+        slotLabel: slotLabelForCat(seg.category),
+        color: seg.color,
+        colorHex: seg.colorHex,
+        price: 299,
+        imageUrl: seg.cutoutDataUrl,
+        svgType: seg.svgType,
+        taobaoUrl: `https://s.taobao.com/search?q=${encodeURIComponent(`${seg.color} ${seg.name}`)}`,
+        jdUrl: `https://search.jd.com/Search?keyword=${encodeURIComponent(`${seg.color} ${seg.name}`)}`,
+        similarItems: [],
+        cutoutFile: seg.cutoutFile,
+        cropFile: seg.cropFile,
+        bbox: seg.bbox,
+      });
+    });
+
+    lookCutoutCache.set(look.id, nextPieces);
+    mergedPieces.value = nextPieces;
+    toast.show(
+      extracted.length > 0
+        ? `已从造型中抠出 ${extracted.length} 件透明单品`
+        : '暂未在画面中检测到可分离单品'
+    );
+  } catch (e: any) {
+    if (runId === lookRunId) {
+      toast.show(e?.message || '造型抠图失败，可送入 AI 识别工作台重试');
+    }
+  } finally {
+    disposeParsedClothesMap(parsed);
+    if (runId === lookRunId) {
+      cutoutRunning.value = false;
+    }
+  }
+}
+
+async function handoffLookToStudio() {
+  const look = props.look;
+  if (!look || handingOff.value) return;
+  handingOff.value = true;
+  menuOpen.value = false;
+  try {
+    await handoffImageUrlToVisionStudio(look.modelImageUrl, `look-${look.id}`, router, () =>
+      emit('close')
+    );
+  } catch (e: any) {
+    toast.show(e?.message || '送入 AI 识别工作台失败');
+  } finally {
+    handingOff.value = false;
+  }
+}
 
 watch(
   () => props.look,
   (val) => {
+    lookRunId += 1;
     menuOpen.value = false;
     commentsOpen.value = false;
     commentInput.value = '';
     modelImgFailed.value = false;
+    cutoutRunning.value = false;
     localComments.value = val?.sampleComments ? [...val.sampleComments] : [];
+    if (val) {
+      mergedPieces.value = lookCutoutCache.get(val.id) ? [...lookCutoutCache.get(val.id)!] : [];
+      preloadSegFormerSession();
+      if (props.autoCutout && !lookCutoutCache.has(val.id)) {
+        void runLookCutout();
+      }
+    } else {
+      mergedPieces.value = [];
+    }
   },
   { immediate: true }
 );
@@ -115,6 +282,26 @@ function markPieceFailed(key: string) {
             class="absolute right-0 mt-2 w-48 bg-white rounded-2xl border border-black/10 shadow-float py-1.5 text-[13px]"
           >
             <button
+              @click="
+                menuOpen = false;
+                void runLookCutout();
+              "
+              :disabled="cutoutRunning"
+              class="w-full px-4 py-2 text-left hover:bg-[#F5F5F5] flex items-center gap-2 text-black disabled:opacity-55"
+            >
+              <AppIcon v-if="cutoutRunning" name="loader" :size="14" class="animate-spin" />
+              <AppIcon v-else name="scissors" :size="14" />
+              {{ cutoutRunning ? '正在抠图拆衣…' : 'AI 抠出上身单品' }}
+            </button>
+            <button
+              @click="handoffLookToStudio"
+              :disabled="handingOff"
+              class="w-full px-4 py-2 text-left hover:bg-[#F5F5F5] flex items-center gap-2 text-black disabled:opacity-55"
+            >
+              <AppIcon name="scan" :size="14" />
+              送入 AI 识别工作台
+            </button>
+            <button
               @click="restyleWithMyCloset"
               :disabled="restyling"
               class="w-full px-4 py-2 text-left hover:bg-[#F5F5F5] flex items-center gap-2 text-black disabled:opacity-55 disabled:cursor-not-allowed"
@@ -143,14 +330,15 @@ function markPieceFailed(key: string) {
             class="absolute left-3 sm:left-5 top-16 bottom-6 z-20 flex flex-col gap-2.5 overflow-y-auto no-scrollbar py-1 pr-1"
           >
             <button
-              v-for="p in look.pieces"
+              v-for="p in displayedPieces"
               :key="p.id"
               @click="emit('select-piece', p)"
               class="group flex flex-col items-center w-[62px] sm:w-[74px] shrink-0 focus:outline-none"
               :title="`${p.brand} · ${p.name}（点击查看淘宝/京东同款）`"
             >
               <div
-                class="w-[58px] h-[58px] sm:w-[68px] sm:h-[68px] rounded-2xl bg-white border border-black/[0.08] group-hover:border-black shadow-card group-hover:shadow-editorial p-1.5 flex items-center justify-center overflow-hidden transition-all duration-200 group-hover:scale-105"
+                class="w-[58px] h-[58px] sm:w-[68px] sm:h-[68px] rounded-2xl border border-black/[0.08] group-hover:border-black shadow-card group-hover:shadow-editorial p-1.5 flex items-center justify-center overflow-hidden transition-all duration-200 group-hover:scale-105"
+                :class="p.cutoutFile ? 'cutout-checker' : 'bg-white'"
               >
                 <img
                   v-if="isRealImg(p.imageUrl, p.id)"
@@ -215,8 +403,23 @@ function markPieceFailed(key: string) {
             </p>
           </div>
 
-          <!-- Bottom-Right Vertical Social Actions (Matches Alta Image 2: Heart / Comment / Restyle) -->
+          <!-- Bottom-Right Vertical Social Actions (Matches Alta Image 2: Cutout / Heart / Comment / Restyle) -->
           <div class="absolute right-4 sm:right-6 bottom-6 z-20 flex flex-col items-center gap-4">
+            <button
+              @click="runLookCutout"
+              :disabled="cutoutRunning"
+              class="flex flex-col items-center gap-1 group focus:outline-none disabled:opacity-70"
+              title="AI 抠出上身单品"
+            >
+              <span
+                class="w-10 h-10 rounded-full bg-white/95 hover:bg-black hover:text-white border border-black/[0.08] shadow-card flex items-center justify-center transition group-active:scale-90 text-black"
+              >
+                <AppIcon v-if="cutoutRunning" name="loader" :size="17" class="animate-spin" />
+                <AppIcon v-else name="scissors" :size="17" />
+              </span>
+              <span class="text-[10.5px] font-medium text-black">{{ cutoutRunning ? '抠图中' : 'AI抠图' }}</span>
+            </button>
+
             <button
               @click="emit('toggle-like', look.id)"
               class="flex flex-col items-center gap-1 group focus:outline-none"
@@ -304,3 +507,11 @@ function markPieceFailed(key: string) {
     </div>
   </transition>
 </template>
+
+<style scoped>
+.cutout-checker {
+  background-color: #ffffff;
+  background-image: repeating-conic-gradient(#f3f3f3 0% 25%, #ffffff 0% 50%);
+  background-size: 10px 10px;
+}
+</style>

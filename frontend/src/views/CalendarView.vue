@@ -6,6 +6,7 @@ import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
 import { useSimulatedProgress } from '@/composables/useSimulatedProgress';
+import { handoffImageUrlToVisionStudio } from '@/utils/outfitImageHandoff';
 import type { OutfitPlanVo } from '@/types';
 import AppIcon from '@/components/AppIcon.vue';
 import AltaProgressBar from '@/components/AltaProgressBar.vue';
@@ -21,6 +22,20 @@ const toast = useToastStore();
 
 const subTab = ref<'calendar' | 'favorites'>(route.query.tab === 'favorites' ? 'favorites' : 'calendar');
 const calendarMode = ref<'photo' | 'palette'>('photo');
+const handingOffOotd = ref(false);
+
+async function extractOotdGarments() {
+  const rec = selectedRecord.value;
+  if (!rec?.ootdPhotoUrl || handingOffOotd.value) return;
+  handingOffOotd.value = true;
+  try {
+    await handoffImageUrlToVisionStudio(rec.ootdPhotoUrl, `ootd-${rec.id}`, router);
+  } catch (e: any) {
+    toast.show(e?.message || '发送实拍到工作台失败');
+  } finally {
+    handingOffOotd.value = false;
+  }
+}
 
 const now = new Date();
 const viewYear = ref(now.getFullYear());
@@ -596,16 +611,27 @@ function openLookInEngine(plan: OutfitPlanVo) {
               </span>
             </div>
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="button"
-                @click="runOotdCritique"
-                :disabled="critiquingOotd"
-                class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-black hover:bg-[#262626] text-white text-[12px] font-medium transition disabled:opacity-55 disabled:cursor-not-allowed"
-              >
-                <AppIcon v-if="critiquingOotd" name="loader" :size="13" class="animate-spin" />
-                <AppIcon v-else name="sparkles" :size="13" />
-                {{ critiquingOotd ? 'AI 审图体检中...' : 'AI 体检这套实拍' }}
-              </button>
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  @click="runOotdCritique"
+                  :disabled="critiquingOotd"
+                  class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-black hover:bg-[#262626] text-white text-[12px] font-medium transition disabled:opacity-55 disabled:cursor-not-allowed"
+                >
+                  <AppIcon v-if="critiquingOotd" name="loader" :size="13" class="animate-spin" />
+                  <AppIcon v-else name="sparkles" :size="13" />
+                  {{ critiquingOotd ? 'AI 审图体检中...' : 'AI 体检这套实拍' }}
+                </button>
+                <button
+                  type="button"
+                  @click="extractOotdGarments"
+                  :disabled="handingOffOotd"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-black/15 hover:border-black bg-white hover:bg-[#F5F5F5] text-black text-[12px] font-medium transition disabled:opacity-55"
+                >
+                  <AppIcon name="scissors" :size="12" />
+                  {{ handingOffOotd ? '处理中…' : '抠出单品入橱' }}
+                </button>
+              </div>
               <div class="flex items-center gap-1.5">
                 <button
                   type="button"

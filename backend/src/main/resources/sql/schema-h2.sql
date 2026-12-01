@@ -232,3 +232,69 @@ CREATE TABLE IF NOT EXISTS `ai_async_job` (
   KEY `idx_ai_job_user_type_status` (`user_id`, `job_type`, `status`),
   CONSTRAINT `fk_ai_job_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS `community_post` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `user_id` BIGINT DEFAULT NULL,
+  `author_name` VARCHAR(60) NOT NULL,
+  `author_avatar` VARCHAR(500) DEFAULT NULL,
+  `source_type` VARCHAR(24) NOT NULL DEFAULT 'ootd_photo',
+  `title` VARCHAR(120) NOT NULL,
+  `caption` VARCHAR(1000) DEFAULT NULL,
+  `cover_image_url` VARCHAR(500) NOT NULL,
+  `gender` VARCHAR(16) NOT NULL DEFAULT 'womens',
+  `height_cm` INT DEFAULT NULL,
+  `weight_kg` INT DEFAULT NULL,
+  `body_shape` VARCHAR(32) DEFAULT NULL,
+  `color_season` VARCHAR(32) DEFAULT NULL,
+  `city` VARCHAR(40) DEFAULT NULL,
+  `weather_temp` INT DEFAULT NULL,
+  `scene_tag` VARCHAR(32) DEFAULT NULL,
+  `budget_total` DECIMAL(10,2) DEFAULT NULL,
+  `hashtags_json` TEXT DEFAULT NULL,
+  `worn_items_json` TEXT DEFAULT NULL,
+  `likes_count` INT NOT NULL DEFAULT 0,
+  `comments_count` INT NOT NULL DEFAULT 0,
+  `restyles_count` INT NOT NULL DEFAULT 0,
+  `status` VARCHAR(16) NOT NULL DEFAULT 'PUBLISHED',
+  `source_platform` VARCHAR(24) DEFAULT 'alta',
+  `external_note_id` VARCHAR(120) DEFAULT NULL,
+  `source_url` VARCHAR(500) DEFAULT NULL,
+  `image_width` INT DEFAULT NULL,
+  `image_height` INT DEFAULT NULL,
+  `synced_at` DATETIME DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_cpost_status_created` (`status`, `created_at`),
+  KEY `idx_cpost_height_body` (`height_cm`, `body_shape`),
+  KEY `idx_cpost_scene_temp` (`scene_tag`, `weather_temp`),
+  KEY `idx_cpost_ext_note` (`external_note_id`),
+  KEY `idx_cpost_user` (`user_id`),
+  CONSTRAINT `fk_cpost_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS `community_like` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `user_id` BIGINT NOT NULL,
+  `post_id` BIGINT NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_clike_user_post` (`user_id`, `post_id`),
+  KEY `idx_clike_post_created` (`post_id`, `created_at`),
+  CONSTRAINT `fk_clike_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_clike_post` FOREIGN KEY (`post_id`) REFERENCES `community_post` (`id`) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS `community_comment` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `post_id` BIGINT NOT NULL,
+  `user_id` BIGINT NOT NULL,
+  `author_name` VARCHAR(60) NOT NULL,
+  `content` VARCHAR(500) NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_ccomment_post_created` (`post_id`, `created_at`),
+  CONSTRAINT `fk_ccomment_post` FOREIGN KEY (`post_id`) REFERENCES `community_post` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_ccomment_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE CASCADE
+);

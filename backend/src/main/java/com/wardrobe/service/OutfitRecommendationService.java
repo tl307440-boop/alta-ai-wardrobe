@@ -2928,18 +2928,18 @@ public class OutfitRecommendationService {
                 planVo.getSlots().stream().map(s -> s.getItem().getName() + " " + s.getItem().getColor()).collect(Collectors.joining(" ")))
                 .toLowerCase();
         if (joined.contains("西装") || joined.contains("面试")) {
-            return "/alta/looks/w2.webp";
+            return "/community/look-04.jpg";
         }
         if (joined.contains("美拉德") || joined.contains("焦糖") || joined.contains("麂皮") || joined.contains("风衣")) {
-            return "/alta/looks/w3.webp";
+            return "/community/look-01.jpg";
         }
         if (joined.contains("裙") || joined.contains("约会")) {
-            return "/alta/looks/w5.webp";
+            return "/community/look-07.jpg";
         }
         if (joined.contains("黑") || joined.contains("冷淡")) {
-            return "/alta/looks/w10.webp";
+            return "/community/look-05.jpg";
         }
-        return "/alta/looks/w8.webp";
+        return "/community/look-02.jpg";
     }
 
     public OutfitDto.PlanVo getPlanById(Long userId, Long planId) {

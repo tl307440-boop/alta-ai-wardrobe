@@ -448,6 +448,14 @@ export interface CustomStudioModel {
   engineUsed?: string;
 }
 
+export interface ExternalSearchLink {
+  platform: 'taobao' | 'jd' | '1688' | 'pdd' | 'xhs' | string;
+  label: string;
+  url: string;
+  badgeColor: string;
+  hint?: string;
+}
+
 export interface InspirationItemMatch {
   slotLabel: string;
   name: string;
@@ -457,11 +465,15 @@ export interface InspirationItemMatch {
   svgType?: string;
   styleTags: string[];
   keywords?: string;
+  searchQuery?: string;
+  matchSource?: 'wardrobe' | 'catalog' | 'external_fallback' | string;
+  bbox?: BoundingBox | null;
   posX: number;
   posY: number;
   matchedWardrobe: WardrobeItem | null;
   similarity: number;
   products: ProductItem[];
+  externalLinks?: ExternalSearchLink[];
 }
 
 export interface InspirationAnalyzeResult {
@@ -502,6 +514,9 @@ export interface InspoLookPiece {
   taobaoUrl: string;
   jdUrl: string;
   similarItems: InspoSimilarProduct[];
+  bbox?: BoundingBox | null;
+  cutoutFile?: File | null;
+  cropFile?: File | null;
 }
 
 export interface InspoLook {
@@ -565,6 +580,219 @@ export interface InspoLikeToggle {
   lookId: string;
   liked: boolean;
   likesCount: number;
+}
+
+export interface CommunityWornItem {
+  id: string;
+  name: string;
+  category: string;
+  slotLabel: string;
+  color: string;
+  colorHex: string;
+  size?: string;
+  price?: number;
+  brand?: string;
+  imageUrl?: string;
+  svgType?: string;
+  bbox?: BoundingBox | null;
+  matchedWardrobeName?: string | null;
+  similarity?: number;
+  externalLinks?: ExternalSearchLink[];
+}
+
+export interface CommunityComment {
+  id: number;
+  postId: number;
+  userId: number;
+  authorName: string;
+  content: string;
+  canDelete: boolean;
+  createdAt: string;
+}
+
+export interface CommunityPostSummary {
+  id: number;
+  userId?: number | null;
+  authorName: string;
+  authorAvatar?: string | null;
+  sourceType: 'ootd_photo' | 'flatlay' | 'tryon' | 'seed' | 'xhs_sync' | string;
+  title: string;
+  caption?: string;
+  coverImageUrl: string;
+  gender: 'womens' | 'mens' | 'unisex' | string;
+  heightCm?: number | null;
+  weightKg?: number | null;
+  bodyShape?: string | null;
+  colorSeason?: string | null;
+  city?: string | null;
+  weatherTemp?: number | null;
+  sceneTag?: string | null;
+  budgetTotal?: number | null;
+  hashtags: string[];
+  wornItems: CommunityWornItem[];
+  likesCount: number;
+  commentsCount: number;
+  restylesCount: number;
+  liked: boolean;
+  canDelete: boolean;
+  heightDiffCm?: number | null;
+  matchHint?: string | null;
+  sourcePlatform?: string;
+  externalNoteId?: string | null;
+  sourceUrl?: string | null;
+  imageWidth?: number | null;
+  imageHeight?: number | null;
+  syncedAt?: string | null;
+  breakdownReady?: boolean;
+  createdAt: string;
+}
+
+export interface CommunityPostDetail extends CommunityPostSummary {
+  comments: CommunityComment[];
+  relatedPosts: CommunityPostSummary[];
+  xhsMoreUrl: string;
+}
+
+export interface CommunityFeedResponse {
+  posts: CommunityPostSummary[];
+  total: number;
+  likedCount: number;
+  usingSeedFallback?: boolean;
+  syncedCount?: number;
+  lastSyncedAt?: string | null;
+  xhsMoreUrl: string;
+}
+
+export interface CommunityIngestItemPayload {
+  externalNoteId?: string;
+  sourcePlatform?: string;
+  sourceUrl?: string;
+  title: string;
+  caption?: string;
+  authorName?: string;
+  authorAvatarUrl?: string;
+  coverImageUrl?: string;
+  imageBase64?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+  likesCount?: number;
+  hashtags?: string[];
+  sceneTag?: string;
+  heightCm?: number;
+  city?: string;
+}
+
+export interface CommunityBatchIngestPayload {
+  items: CommunityIngestItemPayload[];
+  batchTag?: string;
+  sourcePlatform?: string;
+}
+
+export interface CommunityBatchIngestResult {
+  inserted: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  errors: string[];
+  posts: CommunityPostSummary[];
+  lastSyncedAt?: string | null;
+}
+
+export interface CommunitySyncStatus {
+  syncedCount: number;
+  realPhotoCount: number;
+  flatlayCount: number;
+  usingSeedFallback: boolean;
+  lastSyncedAt?: string | null;
+  recentTags: string[];
+}
+
+export interface CommunityBreakdownResult {
+  postId: number;
+  wornItems: CommunityWornItem[];
+  usedRealLlm: boolean;
+  cached: boolean;
+  notice?: string;
+}
+
+export interface CommunityFacetOption {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface CommunityFilters {
+  heights: CommunityFacetOption[];
+  bodyShapes: CommunityFacetOption[];
+  scenes: CommunityFacetOption[];
+  sourceTypes: CommunityFacetOption[];
+  userHeightCm?: number | null;
+  userBodyShape?: string | null;
+  userColorSeason?: string | null;
+  userCity?: string | null;
+}
+
+export interface CommunityCreatePayload {
+  title: string;
+  caption?: string;
+  sourceType?: string;
+  coverImageUrl?: string;
+  planId?: number;
+  historyId?: number;
+  gender?: string;
+  heightCm?: number;
+  weightKg?: number;
+  bodyShape?: string;
+  colorSeason?: string;
+  city?: string;
+  weatherTemp?: number;
+  sceneTag?: string;
+  budgetTotal?: number;
+  hashtags?: string[];
+  wornItems?: CommunityWornItem[];
+}
+
+export interface FormulaSlot {
+  slotLabel: string;
+  category: string;
+  itemTitle: string;
+  color: string;
+  colorHex: string;
+  svgType: string;
+  owned: boolean;
+  matchedItem?: WardrobeItem | null;
+  searchQuery: string;
+  externalLinks: ExternalSearchLink[];
+}
+
+export interface OutfitFormula {
+  id: string;
+  title: string;
+  subtitle: string;
+  tempMin: number;
+  tempMax: number;
+  tempLabel: string;
+  sceneTag: string;
+  bodyTip: string;
+  ownedCount: number;
+  totalCount: number;
+  coveragePct: number;
+  slots: FormulaSlot[];
+  restyleQuery: string;
+  xhsMoreUrl: string;
+}
+
+export interface CommunityLikeToggle {
+  postId: number;
+  liked: boolean;
+  likesCount: number;
+}
+
+export interface CommunityRestyleResult {
+  postId: number;
+  restylesCount: number;
+  promptQuery: string;
+  styleTags: string[];
 }
 
 export interface AiAsyncJob<T = any> {

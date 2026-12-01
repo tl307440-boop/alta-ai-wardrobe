@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
+import { visionApi } from '@/api/modules';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useToastStore } from '@/stores/toast';
 import type { InspoLookPiece, InspoSimilarProduct } from '@/types';
 import AppIcon from './AppIcon.vue';
 import GarmentVisual from './GarmentVisual.vue';
+import ExternalShopLinks from './ExternalShopLinks.vue';
 
 const props = defineProps<{
   piece: InspoLookPiece | null;
@@ -56,6 +58,24 @@ async function addPieceToCloset() {
   if (!props.piece) return;
   adding.value = true;
   try {
+    let processedUrl =
+      props.piece.imageUrl && !props.piece.imageUrl.startsWith('data:')
+        ? props.piece.imageUrl
+        : `svg://${props.piece.svgType || 'trench'}`;
+    let originalUrl: string | undefined;
+
+    if (props.piece.cropFile || props.piece.cutoutFile) {
+      const fd = new FormData();
+      const primary = props.piece.cropFile || props.piece.cutoutFile!;
+      fd.append('file', primary);
+      if (props.piece.cutoutFile) {
+        fd.append('cutoutFile', props.piece.cutoutFile);
+      }
+      const stored = await visionApi.storeItemImage(fd);
+      originalUrl = stored.originalImageUrl;
+      processedUrl = stored.processedImageUrl;
+    }
+
     await wardrobeStore.createItem({
       name: `${props.piece.brand} ${props.piece.name}`.slice(0, 24),
       category: props.piece.category || 'accessory',
@@ -64,7 +84,8 @@ async function addPieceToCloset() {
       seasons: ['春', '秋'],
       styleTags: ['灵感同款', props.piece.slotLabel || '极简通勤'],
       svgType: props.piece.svgType || 'crossbody_bag',
-      processedImageUrl: props.piece.imageUrl || `svg://${props.piece.svgType || 'trench'}`,
+      originalImageUrl: originalUrl,
+      processedImageUrl: processedUrl,
       sourceType: 'screenshot',
       price: Number(props.piece.price) || undefined,
     });
@@ -170,35 +191,26 @@ function openExternalBuy(sim: InspoSimilarProduct, prefer?: 'taobao' | 'jd') {
                 <span class="text-[11.5px] font-sans font-normal text-[#666666] ml-1">参考专柜 / 旗舰价</span>
               </div>
 
-              <!-- Direct China E-commerce Links: Taobao + JD -->
-              <div class="flex flex-wrap items-center gap-2.5 pt-1">
-                <a
-                  :href="piece.taobaoUrl"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#FF5000] hover:bg-[#e64800] text-white text-[12.5px] font-medium transition shadow-sm"
-                >
-                  去淘宝搜同款
-                  <AppIcon name="external-link" :size="13" />
-                </a>
-                <a
-                  :href="piece.jdUrl"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#E1251B] hover:bg-[#c81f16] text-white text-[12.5px] font-medium transition shadow-sm"
-                >
-                  去京东搜同款
-                  <AppIcon name="external-link" :size="13" />
-                </a>
+              <!-- Direct China E-commerce Links: Taobao + JD + 1688 + PDD + XHS -->
+              <div class="space-y-2.5 pt-1">
                 <button
                   @click="addPieceToCloset"
                   :disabled="adding"
-                  class="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-white hover:bg-black hover:text-white border border-black/15 text-black text-[12.5px] font-medium transition disabled:opacity-55 disabled:cursor-not-allowed"
+                  class="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-black hover:bg-black/85 text-white text-[12.5px] font-medium transition disabled:opacity-55 disabled:cursor-not-allowed"
                 >
                   <AppIcon v-if="adding" name="loader" :size="13" class="animate-spin" />
                   <AppIcon v-else name="plus" :size="13" />
                   {{ adding ? '录入中...' : '收入我的衣橱' }}
                 </button>
+                <ExternalShopLinks
+                  :search-query="`${piece.brand} ${piece.name}`"
+                  :budget-limit="Number(piece.price) + 80"
+                  :cutout-file="piece.cutoutFile || null"
+                  :cutout-url="!piece.cutoutFile && isRealImg(piece.imageUrl, 'hero-' + piece.id) ? piece.imageUrl : null"
+                  :bbox="piece.bbox || null"
+                  :item-name="piece.name"
+                  compact
+                />
               </div>
             </div>
           </div>

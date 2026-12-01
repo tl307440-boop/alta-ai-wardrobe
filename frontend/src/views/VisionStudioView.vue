@@ -36,6 +36,7 @@ import AltaProgressBar from '@/components/AltaProgressBar.vue';
 import GarmentSvg from '@/components/GarmentSvg.vue';
 import GarmentVisual from '@/components/GarmentVisual.vue';
 import CutoutMaskEditorModal from '@/components/CutoutMaskEditorModal.vue';
+import ExternalShopLinks from '@/components/ExternalShopLinks.vue';
 
 defineOptions({ name: 'VisionStudioView' });
 
@@ -1239,10 +1240,26 @@ function ensureInspirationLoaded() {
   runInspirationAnalysis();
 }
 
+function consumeIncomingHandoff() {
+  const file = visionStore.consumePendingIncomingFile();
+  if (!file) return;
+  scanMode.value = 'item';
+  selectedFile.value = file;
+  itemScan.sampleId = null;
+  resetScanResult();
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    itemScan.uploadedOriginalDataUrl = String(ev.target?.result || '');
+    void startItemScan();
+  };
+  reader.readAsDataURL(file);
+}
+
 onMounted(() => {
   syncRouteScanMode();
   if (scanMode.value === 'inspiration') ensureInspirationLoaded();
   preloadSegFormerSession();
+  consumeIncomingHandoff();
 });
 
 onActivated(() => {
@@ -1251,7 +1268,15 @@ onActivated(() => {
   if (itemScan.pieces.some((p) => p.flatLayStatus === 'running')) {
     void aiJobsStore.refreshJobs();
   }
+  consumeIncomingHandoff();
 });
+
+watch(
+  () => visionStore.pendingIncomingFile,
+  (f) => {
+    if (f) consumeIncomingHandoff();
+  }
+);
 
 watch(scanMode, (m) => {
   if (m === 'inspiration') ensureInspirationLoaded();
@@ -2189,37 +2214,83 @@ function sleep(ms: number) {
                 </div>
               </div>
 
-              <div v-if="!item.matchedWardrobe" class="mt-3 pt-3 border-t border-black/[0.06]">
-                <div v-if="item.products?.length" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div
-                    v-for="prod in item.products"
-                    :key="prod.id"
-                    class="p-2.5 rounded-xl bg-white border border-black/[0.08] flex items-center gap-3 hover:border-black/30 transition"
-                  >
-                    <div class="w-11 h-11 rounded-lg bg-[#F5F5F5] p-1 shrink-0">
-                      <GarmentVisual :image-url="prod.imageUrl" :svg-type="prod.svgType" :color-hex="prod.colorHex" :alt="prod.title" />
-                    </div>
-                    <div class="min-w-0 flex-1">
-                      <div class="flex items-center gap-1.5">
-                        <span class="text-[10px] px-1.5 py-0.5 rounded font-medium shrink-0" :class="platformBadgeClass(prod.platform)">
-                          {{ prod.platformLabel }}
-                        </span>
-                        <span class="text-[12px] font-medium text-black truncate">{{ prod.title }}</span>
+              <div v-if="!item.matchedWardrobe" class="mt-3 pt-3 border-t border-black/[0.06] space-y-3">
+                <div v-if="item.products?.length" class="space-y-2.5">
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div
+                      v-for="prod in item.products"
+                      :key="prod.id"
+                      class="p-2.5 rounded-xl bg-white border border-black/[0.08] flex items-center gap-3 hover:border-black/30 transition"
+                    >
+                      <div class="w-11 h-11 rounded-lg bg-[#F5F5F5] p-1 shrink-0">
+                        <GarmentVisual :image-url="prod.imageUrl" :svg-type="prod.svgType" :color-hex="prod.colorHex" :alt="prod.title" />
                       </div>
-                      <div class="flex items-center justify-between mt-1">
-                        <span class="font-mono font-semibold text-[13px] text-black">¥{{ prod.price }}</span>
-                        <button
-                          @click.stop="wardrobeStore.activeProductModal = prod"
-                          class="text-[11px] font-medium text-black underline underline-offset-4"
-                        >
-                          去看看 ↗
-                        </button>
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-1.5">
+                          <span class="text-[10px] px-1.5 py-0.5 rounded font-medium shrink-0" :class="platformBadgeClass(prod.platform)">
+                            {{ prod.platformLabel }}
+                          </span>
+                          <span class="text-[12px] font-medium text-black truncate">{{ prod.title }}</span>
+                        </div>
+                        <div class="flex items-center justify-between mt-1">
+                          <span class="font-mono font-semibold text-[13px] text-black">¥{{ prod.price }}</span>
+                          <button
+                            @click.stop="wardrobeStore.activeProductModal = prod"
+                            class="text-[11px] font-medium text-black underline underline-offset-4"
+                          >
+                            去看看 ↗
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>
+                  <div class="pt-1">
+                    <p class="text-[11px] text-[#666666] mb-1.5">站外更多平台搜索同款（支持调整关键词）</p>
+                    <ExternalShopLinks
+                      :search-query="item.searchQuery || `${item.color} ${item.name}`"
+                      :links="item.externalLinks"
+                      :budget-limit="inspirationState.budget"
+                      :source-file="inspirationState.file"
+                      :bbox="item.bbox"
+                      :item-name="item.name"
+                      compact
+                    />
+                  </div>
                 </div>
-                <div v-else class="text-[12px] text-[#666666] py-1">
-                  当前预算 ¥{{ inspirationState.budget }} 以内暂无完全匹配商品。
+                <div v-else class="rounded-2xl bg-[#FAFAFA] border border-black/[0.06] p-3 space-y-2.5">
+                  <div class="flex items-center justify-between gap-2 flex-wrap">
+                    <span class="text-[12px] font-medium text-black">
+                      站内样本库在 ¥{{ inspirationState.budget }} 内暂无直接匹配 · 已生成全网外站同款直达
+                    </span>
+                    <button
+                      type="button"
+                      @click.stop="
+                        wardrobeStore.createItem({
+                          name: item.name,
+                          category: item.category,
+                          color: item.color,
+                          colorHex: item.colorHex,
+                          seasons: ['春', '秋'],
+                          styleTags: item.styleTags?.length ? item.styleTags : ['街拍灵感'],
+                          svgType: item.svgType || 'tshirt',
+                          processedImageUrl: `svg://${item.svgType || 'tshirt'}`,
+                          sourceType: 'screenshot',
+                        }).then(() => toast.show(`已将「${item.name}」记入衣橱待入清单`))
+                      "
+                      class="text-[11px] font-medium text-black underline underline-offset-4"
+                    >
+                      + 收入衣橱
+                    </button>
+                  </div>
+                  <ExternalShopLinks
+                    :search-query="item.searchQuery || `${item.color} ${item.name}`"
+                    :links="item.externalLinks"
+                    :budget-limit="inspirationState.budget"
+                    :source-file="inspirationState.file"
+                    :bbox="item.bbox"
+                    :item-name="item.name"
+                    compact
+                  />
                 </div>
               </div>
             </div>

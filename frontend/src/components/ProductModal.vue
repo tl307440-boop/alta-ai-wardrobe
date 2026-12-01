@@ -1,26 +1,17 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useToastStore } from '@/stores/toast';
 import { platformBadgeClass } from '@/utils/constants';
 import AppIcon from './AppIcon.vue';
 import GarmentVisual from './GarmentVisual.vue';
+import ExternalShopLinks from './ExternalShopLinks.vue';
 
 const router = useRouter();
 const wardrobeStore = useWardrobeStore();
 const toast = useToastStore();
 const adding = ref(false);
-
-const taobaoSearchUrl = computed(() => {
-  const title = wardrobeStore.activeProductModal?.title || '';
-  return `https://s.taobao.com/search?q=${encodeURIComponent(title)}`;
-});
-
-const jdSearchUrl = computed(() => {
-  const title = wardrobeStore.activeProductModal?.title || '';
-  return `https://search.jd.com/Search?keyword=${encodeURIComponent(title)}`;
-});
 
 async function mockPurchaseAndAdd() {
   const prod = wardrobeStore.activeProductModal;
@@ -98,27 +89,13 @@ async function mockPurchaseAndAdd() {
           </div>
         </div>
 
-        <!-- Direct China E-commerce Links -->
-        <div class="grid grid-cols-2 gap-2.5">
-          <a
-            :href="taobaoSearchUrl"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="py-2.5 rounded-full bg-[#FF5000] hover:bg-[#e64800] text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition"
-          >
-            去淘宝搜同款
-            <AppIcon name="external-link" :size="13" />
-          </a>
-          <a
-            :href="jdSearchUrl"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="py-2.5 rounded-full bg-[#E1251B] hover:bg-[#c81f16] text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition"
-          >
-            去京东搜同款
-            <AppIcon name="external-link" :size="13" />
-          </a>
-        </div>
+        <!-- Direct China E-commerce Links (Taobao / JD / 1688 / PDD / XHS) -->
+        <ExternalShopLinks
+          :search-query="wardrobeStore.activeProductModal.title"
+          :budget-limit="Number(wardrobeStore.activeProductModal.price) + 100"
+          :item-name="wardrobeStore.activeProductModal.title"
+          compact
+        />
 
         <div class="flex gap-2.5 pt-1">
           <button
