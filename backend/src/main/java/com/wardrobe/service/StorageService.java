@@ -60,6 +60,8 @@ public class StorageService {
 
     public record StudioMattingResult(byte[] pngBytes, boolean succeeded) {}
 
+    public record ThumbnailResource(byte[] bytes, String contentType, String etag) {}
+
     private record ValidatedImage(byte[] bytes, String ext, String mimeType) {}
 
     private ValidatedImage validate(MultipartFile file) {
@@ -1035,6 +1037,210 @@ public class StorageService {
             r = r.substring(0, r.length() - 1);
         }
         return r;
+    }
+
+    /**
+     * On-demand compressed thumbnail generator with strict path traversal protection and disk cache under uploads/.thumbs/.
+     * Opaque photos (e.g. 2-3MB PNG try-on renders or OOTD uploads) compress to ~25KB JPEG; genuine transparent
+     * garment cutouts preserve alpha as resized PNG; WebP assets pass through natively.
+     */
+    public ThumbnailResource getOrCreateThumbnail(String rawPath, int requestedWidth, int qualityPercent) {
+        if (rawPath == null || rawPath.isBlank()) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "缩略图路径不能为空");
+        }
+        String cleanPath = rawPath.trim();
+        if (cleanPath.contains("..") || cleanPath.contains("\\") || cleanPath.contains("?")
+                || cleanPath.contains("#") || cleanPath.contains("\0")
+                || cleanPath.contains("/.thumbs/")) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "非法的缩略图路径");
+        }
+        String lower = cleanPath.toLowerCase(Locale.ROOT);
+        if (!(lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp"))) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "仅支持图片文件生成缩略图");
+        }
+
+        Path sourceFile = resolveAllowedMediaPath(cleanPath);
+        if (sourceFile == null || !Files.exists(sourceFile) || !Files.isRegularFile(sourceFile)) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "未找到对应的图片资源");
+        }
+
+        int bucketWidth = bucketThumbWidth(requestedWidth);
+        int clampedQuality = Math.max(60, Math.min(90, qualityPercent));
+        float quality = clampedQuality / 100.0f;
+
+        try {
+            long fileSize = Files.size(sourceFile);
+            long lastModified = Files.getLastModifiedTime(sourceFile).toMillis();
+            String cacheSeed = cleanPath + "|" + fileSize + "|" + lastModified + "|w=" + bucketWidth + "|q=" + clampedQuality;
+            String hash = sha256Hex(cacheSeed);
+
+            Path thumbDir = rootDir.resolve(".thumbs").normalize();
+            Files.createDirectories(thumbDir);
+
+            // Fast path: check cached JPEG or PNG thumbnail
+            Path cachedJpg = thumbDir.resolve(hash + ".jpg");
+            if (Files.exists(cachedJpg) && Files.isRegularFile(cachedJpg)) {
+                return new ThumbnailResource(Files.readAllBytes(cachedJpg), "image/jpeg", "\"" + hash + "\"");
+            }
+            Path cachedPng = thumbDir.resolve(hash + ".png");
+            if (Files.exists(cachedPng) && Files.isRegularFile(cachedPng)) {
+                return new ThumbnailResource(Files.readAllBytes(cachedPng), "image/png", "\"" + hash + "\"");
+            }
+
+            byte[] rawBytes = Files.readAllBytes(sourceFile);
+            String detectedExt = detectImageExtensionByMagicBytes(rawBytes);
+            String fallbackMime = switch (detectedExt != null ? detectedExt : "") {
+                case "png" -> "image/png";
+                case "webp" -> "image/webp";
+                default -> "image/jpeg";
+            };
+
+            BufferedImage src = ImageIO.read(new ByteArrayInputStream(rawBytes));
+            if (src == null || src.getWidth() < 2 || src.getHeight() < 2) {
+                // WebP or unsupported ImageIO codec: pass through original lightweight bytes safely
+                return new ThumbnailResource(rawBytes, fallbackMime, "\"" + hash + "\"");
+            }
+
+            int srcW = src.getWidth();
+            int srcH = src.getHeight();
+            if (srcW <= bucketWidth && rawBytes.length <= 55 * 1024) {
+                return new ThumbnailResource(rawBytes, fallbackMime, "\"" + hash + "\"");
+            }
+
+            int targetW = Math.min(srcW, bucketWidth);
+            int targetH = Math.max(1, (int) Math.round((double) srcH * targetW / srcW));
+            boolean preserveAlpha = hasEffectiveTransparency(src);
+
+            byte[] encoded;
+            String outMime;
+            Path targetCacheFile;
+            if (preserveAlpha) {
+                BufferedImage resized = new BufferedImage(targetW, targetH, BufferedImage.TYPE_INT_ARGB);
+                Graphics2D g = resized.createGraphics();
+                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+                g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g.drawImage(src, 0, 0, targetW, targetH, null);
+                g.dispose();
+
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                ImageIO.write(resized, "png", baos);
+                encoded = baos.toByteArray();
+                outMime = "image/png";
+                targetCacheFile = cachedPng;
+            } else {
+                BufferedImage resized = new BufferedImage(targetW, targetH, BufferedImage.TYPE_INT_RGB);
+                Graphics2D g = resized.createGraphics();
+                g.setColor(Color.WHITE);
+                g.fillRect(0, 0, targetW, targetH);
+                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+                g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g.drawImage(src, 0, 0, targetW, targetH, null);
+                g.dispose();
+
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");
+                ImageWriter writer = writers.next();
+                try (MemoryCacheImageOutputStream out = new MemoryCacheImageOutputStream(baos)) {
+                    ImageWriteParam param = writer.getDefaultWriteParam();
+                    param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+                    param.setCompressionQuality(quality);
+                    writer.setOutput(out);
+                    writer.write(null, new IIOImage(resized, null, null), param);
+                } finally {
+                    writer.dispose();
+                }
+                encoded = baos.toByteArray();
+                outMime = "image/jpeg";
+                targetCacheFile = cachedJpg;
+            }
+
+            try {
+                Path tmp = thumbDir.resolve(hash + "." + UUID.randomUUID().toString().substring(0, 8) + ".tmp");
+                Files.write(tmp, encoded);
+                try {
+                    Files.move(tmp, targetCacheFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException moveEx) {
+                    Files.deleteIfExists(tmp);
+                }
+            } catch (IOException ignored) {
+                // Disk cache write failure should not break thumbnail delivery
+            }
+
+            return new ThumbnailResource(encoded, outMime, "\"" + hash + "\"");
+        } catch (BusinessException be) {
+            throw be;
+        } catch (IOException e) {
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR, "生成图片缩略图失败");
+        }
+    }
+
+    private Path resolveAllowedMediaPath(String cleanPath) {
+        if (cleanPath.startsWith("/uploads/")) {
+            String rel = cleanPath.substring("/uploads/".length());
+            if (rel.isBlank() || rel.startsWith("/") || rel.startsWith(".thumbs")) {
+                return null;
+            }
+            Path resolved = rootDir.resolve(rel).normalize();
+            return resolved.startsWith(rootDir) ? resolved : null;
+        }
+        if (cleanPath.startsWith("/community/") || cleanPath.startsWith("/alta/")) {
+            String rel = cleanPath.substring(1);
+            Path[] candidateRoots = new Path[]{
+                    Paths.get(frontendPublicDir != null ? frontendPublicDir : "../frontend/public").toAbsolutePath().normalize(),
+                    Paths.get("frontend", "public").toAbsolutePath().normalize(),
+                    Paths.get("..", "frontend", "public").toAbsolutePath().normalize()
+            };
+            for (Path base : candidateRoots) {
+                Path resolved = base.resolve(rel).normalize();
+                if (resolved.startsWith(base) && Files.exists(resolved) && Files.isRegularFile(resolved)) {
+                    return resolved;
+                }
+            }
+            return null;
+        }
+        throw new BusinessException(ErrorCode.PARAM_INVALID, "路径不在允许的图片目录范围内");
+    }
+
+    private static int bucketThumbWidth(int requested) {
+        if (requested <= 260) return 240;
+        if (requested <= 400) return 360;
+        if (requested <= 560) return 480;
+        return 720;
+    }
+
+    private static boolean hasEffectiveTransparency(BufferedImage img) {
+        if (img == null || !img.getColorModel().hasAlpha()) {
+            return false;
+        }
+        int w = img.getWidth();
+        int h = img.getHeight();
+        int stepX = Math.max(1, w / 40);
+        int stepY = Math.max(1, h / 40);
+        for (int y = 0; y < h; y += stepY) {
+            for (int x = 0; x < w; x += stepX) {
+                int alpha = (img.getRGB(x, y) >>> 24) & 0xFF;
+                if (alpha < 245) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String sha256Hex(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString().substring(0, 32);
+        } catch (Exception e) {
+            return UUID.randomUUID().toString().replace("-", "");
+        }
     }
 
     /**

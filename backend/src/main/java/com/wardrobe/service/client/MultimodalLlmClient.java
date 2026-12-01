@@ -79,7 +79,12 @@ public class MultimodalLlmClient {
         String chatBase = (req != null && req.getBaseUrl() != null && !req.getBaseUrl().isBlank())
                 ? trimSlash(req.getBaseUrl()) : trimSlash(saved.baseUrl());
         String chatKey = (req != null && req.getApiKey() != null && !req.getApiKey().isBlank())
-                ? req.getApiKey().trim() : saved.apiKey();
+                ? req.getApiKey().trim()
+                : aiConfigService.resolveSavedMainKeyForTest(
+                        userId,
+                        req != null ? req.getProviderName() : null,
+                        chatBase,
+                        saved);
         String chatModel = (req != null && req.getChatModel() != null && !req.getChatModel().isBlank())
                 ? req.getChatModel().trim() : saved.chatModel();
 

@@ -36,6 +36,11 @@ public class OutfitController {
         return Result.ok(outfitService.recommendBatch(UserContextHolder.getUserId(), body));
     }
 
+    @PostMapping("/outfit/remix")
+    public Result<OutfitDto.PlanVo> createRemix(@RequestBody OutfitDto.CreateRemixPlanRequest req) {
+        return Result.ok("已将抠图单品送入搭配画板", outfitService.createRemixPlan(UserContextHolder.getUserId(), req));
+    }
+
     @PostMapping("/outfit/critique")
     public Result<OutfitDto.OutfitCritiqueVo> critiqueOutfit(
             @RequestParam("file") MultipartFile file,

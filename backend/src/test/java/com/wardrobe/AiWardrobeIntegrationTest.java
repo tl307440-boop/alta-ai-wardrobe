@@ -184,7 +184,24 @@ class AiWardrobeIntegrationTest {
         assertThat(resolved.apiKey()).isEqualTo(rawKey);
         assertThat(resolved.visionModel()).isEqualTo("qwen-vl-max");
 
-        // Update model with blank apiKey -> preserves stored encrypted key
+        // Update same provider's model with blank apiKey -> preserves stored encrypted key
+        mockMvc.perform(put("/api/ai-config")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "providerName", "dashscope",
+                                "baseUrl", "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                                "apiKey", "",
+                                "visionModel", "qwen-vl-plus",
+                                "chatModel", "qwen-turbo",
+                                "enabled", true
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.hasApiKey").value(true))
+                .andExpect(jsonPath("$.data.visionModel").value("qwen-vl-plus"));
+        assertThat(aiConfigService.resolveForUser(userId).apiKey()).isEqualTo(rawKey);
+
+        // Switching to a different unconfigured provider isolates keys while preserving dashscope in vault
         mockMvc.perform(put("/api/ai-config")
                         .header("Authorization", "Bearer " + token)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -197,11 +214,10 @@ class AiWardrobeIntegrationTest {
                                 "enabled", true
                         ))))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.hasApiKey").value(true))
-                .andExpect(jsonPath("$.data.visionModel").value("gpt-4o"));
-        assertThat(aiConfigService.resolveForUser(userId).apiKey()).isEqualTo(rawKey);
+                .andExpect(jsonPath("$.data.hasApiKey").value(false))
+                .andExpect(jsonPath("$.data.providerProfiles.dashscope.hasApiKey").value(true));
 
-        // Clear API key so other tests run in deterministic fallback mode
+        // Clear dashscope API key so other tests run in deterministic fallback mode
         mockMvc.perform(put("/api/ai-config")
                         .header("Authorization", "Bearer " + token)
                         .contentType(MediaType.APPLICATION_JSON)

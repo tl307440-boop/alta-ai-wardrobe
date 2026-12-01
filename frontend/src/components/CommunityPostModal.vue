@@ -10,6 +10,8 @@ import {
   useCommunityCutout,
   type CommunityEnrichedPiece,
 } from '@/composables/useCommunityCutout';
+import { useOutfitRemix, type RemixDraftCandidate } from '@/composables/useOutfitRemix';
+import { getThumbUrl } from '@/utils/mediaThumb';
 import type { CommunityPostDetail } from '@/types';
 import AppIcon from './AppIcon.vue';
 import AltaProgressBar from './AltaProgressBar.vue';
@@ -17,6 +19,7 @@ import GarmentVisual from './GarmentVisual.vue';
 import CommunityFlatLayCover from './CommunityFlatLayCover.vue';
 import CutoutMaskEditorModal from './CutoutMaskEditorModal.vue';
 import ExternalShopLinks from './ExternalShopLinks.vue';
+import ImageLightboxModal, { type LightboxImageItem } from './ImageLightboxModal.vue';
 
 const props = withDefaults(
   defineProps<{
@@ -38,6 +41,8 @@ const emit = defineEmits<{
 const router = useRouter();
 const lookbookStore = useLookbookStore();
 const toast = useToastStore();
+const { remixing, sendToLookbookRemix } = useOutfitRemix();
+const photoLightboxOpen = ref(false);
 
 const {
   sourceFile,
@@ -258,6 +263,19 @@ async function handleSavePiece(piece: CommunityEnrichedPiece) {
   });
 }
 
+const photoLightboxImages = computed<LightboxImageItem[]>(() => {
+  if (!detail.value || detail.value.sourceType === 'flatlay' || !detail.value.coverImageUrl) return [];
+  return [
+    {
+      src: detail.value.coverImageUrl,
+      thumbSrc: getThumbUrl(detail.value.coverImageUrl, 480),
+      title: detail.value.title,
+      subtitle: `${detail.value.authorName}${detail.value.heightCm ? ` · ${detail.value.heightCm}cm` : ''}`,
+      downloadName: `alta-inspo-${detail.value.id}.jpg`,
+    },
+  ];
+});
+
 async function restyleWithMyCloset() {
   if (!detail.value || restyling.value) return;
   restyling.value = true;
@@ -280,6 +298,59 @@ async function restyleWithMyCloset() {
   } finally {
     restyling.value = false;
   }
+}
+
+async function remixCutoutsToLookbook() {
+  if (!detail.value || remixing.value || breakingDown.value) return;
+  const target = detail.value;
+
+  // Auto-run local SegFormer cutout if real photo has no extracted cutouts yet
+  if (target.sourceType !== 'flatlay' && cutoutCount.value === 0) {
+    toast.show('正在先抠出原图上身单品，随后送入搭配画板试穿…');
+    await runCutoutAndBreakdown(target, {
+      forceBreakdown: false,
+      cutoutOnly: Boolean(target.wornItems?.length),
+    });
+  }
+
+  const piecesWithCutouts = enrichedPieces.value.filter(
+    (p) => Boolean(p.cutoutFile || p.cropFile || p.flatLayStudioUrl || (p.imageUrl && !p.imageUrl.startsWith('svg://')))
+  );
+  const pool = piecesWithCutouts.length > 0 ? piecesWithCutouts : enrichedPieces.value;
+  const candidates: RemixDraftCandidate[] = pool.slice(0, 6).map((p) => {
+    const useFlatLay = p.activeVisualSource === 'flatlay' && Boolean(p.flatLayStudioUrl);
+    return {
+      name: p.name,
+      category: p.category || 'top',
+      color: p.color || '米白',
+      colorHex: p.colorHex || '#EFECE6',
+      svgType: p.svgType,
+      cropFile: useFlatLay ? null : p.cropFile,
+      cutoutFile: useFlatLay ? null : p.cutoutFile,
+      processedImageUrl: useFlatLay
+        ? p.flatLayStudioUrl
+        : !p.cutoutFile && !p.cropFile && p.imageUrl && !p.imageUrl.startsWith('svg://')
+          ? p.imageUrl
+          : undefined,
+      searchKeywords: `${p.brand || ''} ${p.color || ''} ${p.name}`.trim(),
+      styleTags: ['灵感 Remix', target.sceneTag || '日常穿搭'].filter(Boolean),
+    };
+  });
+
+  if (!candidates.length) {
+    toast.show('暂未从该图抠出可用单品，可尝试先点「AI 抠出上身单品」或送入识别工作台');
+    return;
+  }
+
+  await sendToLookbookRemix({
+    themeTitle: `灵感 Remix · ${target.title.slice(0, 22)}`,
+    sceneTag: target.sceneTag || '灵感 Remix 试穿',
+    sourceLabel: `来自「${target.authorName}」的实拍抠图`,
+    sourceImageUrl: target.coverImageUrl,
+    candidates,
+    targetMode: 'collage',
+    onBeforeNavigate: () => emit('close'),
+  });
 }
 </script>
 
@@ -369,12 +440,22 @@ async function restyleWithMyCloset() {
                 :cover-image-url="detail.coverImageUrl"
                 :worn-items="detail.wornItems"
               />
-              <div v-else class="relative inline-block max-w-full max-h-[68vh]">
+              <div v-else class="relative inline-block max-w-full max-h-[68vh] group/cover">
                 <img
                   :src="detail.coverImageUrl"
                   :alt="detail.title"
-                  class="block max-w-full max-h-[68vh] object-contain"
+                  @click="photoLightboxOpen = true"
+                  title="点击加载高清大图"
+                  class="block max-w-full max-h-[68vh] object-contain cursor-zoom-in"
                 />
+                <button
+                  type="button"
+                  @click.stop="photoLightboxOpen = true"
+                  title="查看高清原图"
+                  class="opacity-0 group-hover/cover:opacity-100 focus:opacity-100 absolute right-2.5 bottom-2.5 w-8 h-8 rounded-full bg-black/75 hover:bg-black text-white flex items-center justify-center shadow-sm transition"
+                >
+                  <AppIcon name="maximize" :size="13" />
+                </button>
                 <div
                   v-if="hoveredPiece?.bbox"
                   class="pointer-events-none absolute border-2 border-white shadow-[0_0_0_1px_rgba(0,0,0,0.45)] rounded-xl transition-all duration-150"
@@ -845,7 +926,7 @@ async function restyleWithMyCloset() {
             </div>
 
             <!-- Sticky Bottom Action Bar -->
-            <div class="px-5 py-3.5 border-t border-black/[0.06] bg-white flex items-center justify-between gap-3 shrink-0">
+            <div class="px-4 sm:px-5 py-3 border-t border-black/[0.06] bg-white flex flex-wrap items-center justify-between gap-2.5 shrink-0">
               <div class="flex items-center gap-2">
                 <button
                   type="button"
@@ -856,20 +937,33 @@ async function restyleWithMyCloset() {
                   <AppIcon name="heart" :size="15" :fill="detail.liked ? '#FF2442' : 'none'" />
                   <span class="font-mono">{{ detail.likesCount }}</span>
                 </button>
-                <span class="text-[11.5px] font-mono text-[#666666] hidden sm:inline">
+                <span class="text-[11.5px] font-mono text-[#666666] hidden lg:inline">
                   {{ detail.restylesCount }} 人已复刻
                 </span>
               </div>
 
-              <button
-                type="button"
-                @click="restyleWithMyCloset"
-                :disabled="restyling"
-                class="flex-1 sm:flex-none px-6 py-2.5 rounded-full bg-black hover:bg-black/85 text-white text-[13px] font-medium flex items-center justify-center gap-1.5 transition disabled:opacity-55"
-              >
-                <AppIcon name="sparkles" :size="14" />
-                {{ restyling ? '正在生成复刻方案…' : '用我的衣橱一键复刻' }}
-              </button>
+              <div class="flex items-center gap-2 flex-1 sm:flex-none justify-end">
+                <button
+                  type="button"
+                  @click="restyleWithMyCloset"
+                  :disabled="restyling || remixing"
+                  class="px-4 py-2.5 rounded-full bg-white hover:bg-[#F5F5F5] border border-black/20 hover:border-black text-black text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition disabled:opacity-55"
+                >
+                  <AppIcon v-if="restyling" name="loader" :size="13" class="animate-spin" />
+                  <AppIcon v-else name="sparkles" :size="13" />
+                  {{ restyling ? '匹配中…' : '用我的衣橱复刻' }}
+                </button>
+                <button
+                  type="button"
+                  @click="remixCutoutsToLookbook"
+                  :disabled="remixing || breakingDown || restyling"
+                  class="px-4 sm:px-5 py-2.5 rounded-full bg-black hover:bg-black/85 text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition disabled:opacity-55"
+                >
+                  <AppIcon v-if="remixing || breakingDown" name="loader" :size="13" class="animate-spin" />
+                  <AppIcon v-else name="layers" :size="13" />
+                  {{ remixing ? '送入画板中…' : breakingDown ? '抠图准备中…' : '抠图进画板试穿' }}
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -884,6 +978,12 @@ async function restyleWithMyCloset() {
     :cutout-url="maskEditor.cutoutUrl"
     @close="maskEditor.open = false"
     @apply="handleApplyMask"
+  />
+
+  <ImageLightboxModal
+    :open="photoLightboxOpen"
+    :images="photoLightboxImages"
+    @close="photoLightboxOpen = false"
   />
 </template>
 

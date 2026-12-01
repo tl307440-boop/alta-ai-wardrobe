@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS `user_ai_config` (
   `vton_api_key_encrypted` TEXT DEFAULT NULL,
   `vton_api_key_masked` VARCHAR(100) DEFAULT NULL,
   `vton_public_base_url` VARCHAR(500) DEFAULT NULL,
+  `provider_profiles_json` TEXT DEFAULT NULL,
   `enabled` TINYINT NOT NULL DEFAULT 1,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
@@ -156,6 +157,7 @@ ALTER TABLE `outfit_plan` ADD COLUMN IF NOT EXISTS `collage_layout` TEXT DEFAULT
 ALTER TABLE `outfit_plan` ADD COLUMN IF NOT EXISTS `try_on_image_url` VARCHAR(500) DEFAULT NULL;
 ALTER TABLE `user_ai_config` ADD COLUMN IF NOT EXISTS `image_model` VARCHAR(100) DEFAULT 'gpt-image-1';
 ALTER TABLE `user_ai_config` ADD COLUMN IF NOT EXISTS `model_reference_url` VARCHAR(500) DEFAULT NULL;
+ALTER TABLE `user_ai_config` ADD COLUMN IF NOT EXISTS `provider_profiles_json` TEXT DEFAULT NULL;
 ALTER TABLE `user_preference` ADD COLUMN IF NOT EXISTS `body_shape` VARCHAR(40) DEFAULT 'H型直筒';
 ALTER TABLE `user_preference` ADD COLUMN IF NOT EXISTS `color_season` VARCHAR(40) DEFAULT '中性百搭';
 ALTER TABLE `user_preference` ADD COLUMN IF NOT EXISTS `height_cm` INT DEFAULT 165;

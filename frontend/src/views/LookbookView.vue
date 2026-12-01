@@ -5,6 +5,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
+import { wardrobeApi } from '@/api/modules';
 import {
   CATEGORY_OPTIONS,
   QUICK_SCENARIOS,
@@ -13,9 +14,10 @@ import {
   categoryLabel,
   platformBadgeClass,
 } from '@/utils/constants';
-import type { CollageNode } from '@/types';
+import type { CollageNode, WardrobeItem } from '@/types';
 import AppIcon from '@/components/AppIcon.vue';
 import AltaProgressBar from '@/components/AltaProgressBar.vue';
+import ExternalShopLinks from '@/components/ExternalShopLinks.vue';
 import GarmentVisual from '@/components/GarmentVisual.vue';
 import FlatLayCollageCanvas from '@/components/FlatLayCollageCanvas.vue';
 import TryOnPreviewPanel from '@/components/TryOnPreviewPanel.vue';
@@ -57,6 +59,8 @@ const addItemModalOpen = ref(false);
 const addItemCategory = ref('all');
 const addItemQuery = ref('');
 const addingItemId = ref<number | null>(null);
+const promotingItemId = ref<number | null>(null);
+const expandedShopItemId = ref<number | null>(null);
 
 function syncLookbookUrl(mode: 'grid' | 'collage' | 'tryon', planId?: number | null) {
   try {
@@ -143,9 +147,34 @@ const anchorItem = computed(
 
 const allSlots = computed(() => lookbookStore.currentPlan?.slots || []);
 const missingSlot = computed(() => allSlots.value.find((s) => s.missing) || null);
+const remixDraftSlots = computed(() =>
+  allSlots.value.filter((s) => !s.missing && s.item?.sourceType === 'remix_draft')
+);
 const ownedSlotCount = computed(
   () => allSlots.value.filter((s) => !s.missing && s.item?.id > 0).length
 );
+
+async function handlePromoteDraftItem(item: WardrobeItem) {
+  if (promotingItemId.value !== null) return;
+  promotingItemId.value = item.id;
+  try {
+    const promoted = await wardrobeApi.promote(item.id);
+    if (lookbookStore.currentPlan) {
+      lookbookStore.currentPlan = {
+        ...lookbookStore.currentPlan,
+        slots: lookbookStore.currentPlan.slots.map((s) =>
+          s.item?.id === item.id ? { ...s, item: { ...s.item, sourceType: promoted.sourceType } } : s
+        ),
+      };
+    }
+    await wardrobeStore.refreshItems();
+    toast.show(`已将「${item.name}」正式收入我的衣橱`);
+  } catch (e: any) {
+    toast.show(e?.message || '收入衣橱失败');
+  } finally {
+    promotingItemId.value = null;
+  }
+}
 const planItemIdSet = computed(
   () => new Set(allSlots.value.filter((s) => !s.missing && s.item?.id > 0).map((s) => s.item.id))
 );
@@ -723,6 +752,28 @@ async function handleRecordToday() {
 
         <!-- Stage Body (Zero nested gray wrapper boxes!) -->
         <div class="p-3.5 sm:p-4 space-y-3">
+          <div
+            v-if="remixDraftSlots.length > 0"
+            class="px-3.5 py-2 rounded-2xl bg-[#FAFAFA] border border-black/[0.08] flex flex-wrap items-center justify-between gap-2 text-[12px]"
+          >
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="px-2 py-0.5 rounded-full bg-black text-white text-[10px] font-medium shrink-0">
+                Remix 试穿模式
+              </span>
+              <span class="text-[#444444] truncate">
+                含 {{ remixDraftSlots.length }} 件灵感抠图草稿（不污染正式衣橱，可自由混搭、比价或转正入橱）
+              </span>
+            </div>
+            <button
+              v-if="canvasMode !== 'tryon'"
+              type="button"
+              @click="canvasMode = 'tryon'"
+              class="px-3 py-1 rounded-full bg-black hover:bg-[#262626] text-white text-[11.5px] font-medium inline-flex items-center gap-1 shrink-0 transition"
+            >
+              <AppIcon name="sparkles" :size="11" />
+              立即 AI 模特试穿 →
+            </button>
+          </div>
           <AltaProgressBar
             v-if="lookbookStore.generatingStage.active"
             :progress="lookbookStore.generatingStage.progress"
@@ -912,75 +963,125 @@ async function handleRecordToday() {
             <div
               v-for="(slot, idx) in allSlots"
               :key="`${slot.slotKey}-${slot.item.id}-${idx}`"
-              @click="!slot.missing && (wardrobeStore.drawerItem = slot.item)"
-              class="flex items-center justify-between gap-2.5 p-2 rounded-2xl bg-[#FAFAFA] hover:bg-[#F3F3F3] border transition"
-              :class="slot.missing ? 'border-dashed border-black/20' : 'border-black/[0.05] cursor-pointer'"
+              class="rounded-2xl bg-[#FAFAFA] border transition overflow-hidden"
+              :class="slot.missing ? 'border-dashed border-black/20' : 'border-black/[0.05]'"
             >
-              <div class="flex items-center gap-2.5 min-w-0">
-                <div class="w-11 h-11 rounded-xl bg-white border border-black/[0.06] p-1 shrink-0">
-                  <GarmentVisual
-                    :image-url="slot.item.processedImageUrl"
-                    :svg-type="slot.item.svgType"
-                    :color-hex="slot.item.colorHex"
-                    :alt="slot.item.name"
-                  />
-                </div>
-                <div class="min-w-0">
-                  <div class="text-[13px] font-medium text-black truncate">{{ slot.item.name }}</div>
-                  <div class="text-[11px] text-[#666666]">
-                    {{ slot.slotLabel }} · {{ slot.missing ? '建议补全' : slot.item.color }}
+              <div
+                @click="!slot.missing && slot.item.sourceType !== 'remix_draft' && (wardrobeStore.drawerItem = slot.item)"
+                class="flex items-center justify-between gap-2.5 p-2 hover:bg-[#F3F3F3] transition"
+                :class="!slot.missing && slot.item.sourceType !== 'remix_draft' ? 'cursor-pointer' : ''"
+              >
+                <div class="flex items-center gap-2.5 min-w-0">
+                  <div class="w-11 h-11 rounded-xl bg-white border border-black/[0.06] p-1 shrink-0">
+                    <GarmentVisual
+                      :image-url="slot.item.processedImageUrl"
+                      :svg-type="slot.item.svgType"
+                      :color-hex="slot.item.colorHex"
+                      :alt="slot.item.name"
+                    />
                   </div>
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <span class="text-[13px] font-medium text-black truncate">{{ slot.item.name }}</span>
+                      <span
+                        v-if="!slot.missing && slot.item.sourceType === 'remix_draft'"
+                        class="shrink-0 px-1.5 py-0.2 rounded-full bg-black text-white text-[9.5px] font-medium"
+                      >
+                        灵感草稿
+                      </span>
+                    </div>
+                    <div class="text-[11px] text-[#666666]">
+                      {{ slot.slotLabel }} · {{ slot.missing ? '建议补全' : slot.item.color }}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  v-if="slot.missing"
+                  type="button"
+                  @click.stop="sideTab = 'shop'"
+                  class="shrink-0 px-2.5 py-1 rounded-full bg-black text-white text-[11px] font-medium"
+                >
+                  看同款
+                </button>
+                <div v-else class="shrink-0 flex items-center gap-1">
+                  <button
+                    v-if="slot.anchor"
+                    type="button"
+                    @click.stop="handleToggleSlotLock(slot.item)"
+                    title="点击取消锁定，取消后可换一件"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black hover:bg-[#262626] text-white text-[11px] font-medium transition"
+                  >
+                    <AppIcon name="pin" :size="10" />
+                    已锁定 ×
+                  </button>
+                  <template v-else>
+                    <button
+                      type="button"
+                      @click.stop="handleToggleSlotLock(slot.item)"
+                      title="锁定此单品，微调时保留"
+                      class="w-7 h-7 rounded-full bg-white hover:bg-black hover:text-white border border-black/[0.1] text-[#666666] flex items-center justify-center transition"
+                    >
+                      <AppIcon name="pin" :size="11" />
+                    </button>
+                    <button
+                      type="button"
+                      @click.stop="handleSwapSlot(slot.slotKey, slot.item.id)"
+                      :disabled="swappingSlotKey !== null || lookbookStore.loading"
+                      title="换一件我衣橱的同品类单品"
+                      class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white hover:bg-black hover:text-white border border-black/[0.1] text-[11px] text-black transition disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <AppIcon name="refresh" :size="11" :class="swappingSlotKey === slot.slotKey ? 'animate-spin' : ''" />
+                      {{ swappingSlotKey === slot.slotKey ? '替换中…' : '换一件' }}
+                    </button>
+                  </template>
+                  <button
+                    type="button"
+                    @click.stop="handleRemoveSlot(slot.item.id, slot.item.name)"
+                    :disabled="ownedSlotCount <= 1 || removingItemId !== null || lookbookStore.loading"
+                    title="从本套移除"
+                    class="w-7 h-7 rounded-full bg-white hover:bg-red-500 hover:text-white border border-black/[0.1] text-[#666666] flex items-center justify-center transition disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <AppIcon name="trash" :size="11" />
+                  </button>
                 </div>
               </div>
 
-              <button
-                v-if="slot.missing"
-                type="button"
-                @click.stop="sideTab = 'shop'"
-                class="shrink-0 px-2.5 py-1 rounded-full bg-black text-white text-[11px] font-medium"
+              <!-- Draft Remix Actions: Buy Similar (5 Platforms) or Promote to Permanent Closet -->
+              <div
+                v-if="!slot.missing && slot.item.sourceType === 'remix_draft'"
+                class="px-2.5 pb-2 pt-1.5 border-t border-black/[0.05] space-y-2 bg-white/60"
               >
-                看同款
-              </button>
-              <div v-else class="shrink-0 flex items-center gap-1">
-                <button
-                  v-if="slot.anchor"
-                  type="button"
-                  @click.stop="handleToggleSlotLock(slot.item)"
-                  title="点击取消锁定，取消后可换一件"
-                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black hover:bg-[#262626] text-white text-[11px] font-medium transition"
-                >
-                  <AppIcon name="pin" :size="10" />
-                  已锁定 ×
-                </button>
-                <template v-else>
+                <div class="flex items-center justify-between gap-2">
                   <button
                     type="button"
-                    @click.stop="handleToggleSlotLock(slot.item)"
-                    title="锁定此单品，微调时保留"
-                    class="w-7 h-7 rounded-full bg-white hover:bg-black hover:text-white border border-black/[0.1] text-[#666666] flex items-center justify-center transition"
+                    @click.stop="
+                      expandedShopItemId = expandedShopItemId === slot.item.id ? null : slot.item.id
+                    "
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white hover:bg-[#F2F2F2] border border-black/15 text-[11px] font-medium text-black transition"
                   >
-                    <AppIcon name="pin" :size="11" />
+                    <AppIcon name="shopping-bag" :size="11" />
+                    {{ expandedShopItemId === slot.item.id ? '收起 5 平台比价' : '买原同款 · 5平台比价' }}
                   </button>
                   <button
                     type="button"
-                    @click.stop="handleSwapSlot(slot.slotKey, slot.item.id)"
-                    :disabled="swappingSlotKey !== null || lookbookStore.loading"
-                    title="换一件同品类"
-                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white hover:bg-black hover:text-white border border-black/[0.1] text-[11px] text-black transition disabled:opacity-50 disabled:cursor-not-allowed"
+                    @click.stop="handlePromoteDraftItem(slot.item)"
+                    :disabled="promotingItemId === slot.item.id"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black hover:bg-[#262626] text-white text-[11px] font-medium transition disabled:opacity-55"
                   >
-                    <AppIcon name="refresh" :size="11" :class="swappingSlotKey === slot.slotKey ? 'animate-spin' : ''" />
-                    {{ swappingSlotKey === slot.slotKey ? '替换中…' : '换一件' }}
+                    <AppIcon v-if="promotingItemId === slot.item.id" name="loader" :size="11" class="animate-spin" />
+                    <AppIcon v-else name="plus" :size="11" />
+                    {{ promotingItemId === slot.item.id ? '入橱中…' : '正式收入衣橱' }}
                   </button>
-                </template>
-                <button
-                  type="button"
-                  @click.stop="handleRemoveSlot(slot.item.id, slot.item.name)"
-                  :disabled="ownedSlotCount <= 1 || removingItemId !== null || lookbookStore.loading"
-                  title="从本套移除"
-                  class="w-7 h-7 rounded-full bg-white hover:bg-red-500 hover:text-white border border-black/[0.1] text-[#666666] flex items-center justify-center transition disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  <AppIcon name="trash" :size="11" />
-                </button>
+                </div>
+                <ExternalShopLinks
+                  v-if="expandedShopItemId === slot.item.id"
+                  :item-name="slot.item.name"
+                  :search-query="slot.item.remark || `${slot.item.color || ''} ${slot.item.name}`.trim()"
+                  :cutout-url="slot.item.processedImageUrl"
+                  :budget-limit="Number(lookbookStore.budget) || 300"
+                  compact
+                />
               </div>
             </div>
 

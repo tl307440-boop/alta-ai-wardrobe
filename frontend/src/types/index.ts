@@ -117,6 +117,16 @@ export interface PreferenceAnalytics {
   highestCpw?: number | null;
 }
 
+export interface AiProviderProfile {
+  providerName: string;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  chatModel: string;
+  visionModel: string;
+  imageModel?: string;
+}
+
 export interface AiModelConfig {
   providerName: string;
   baseUrl: string;
@@ -148,6 +158,7 @@ export interface AiModelConfig {
   vtonApiKeyMasked?: string;
   vtonKeyReusesMain?: boolean;
   vtonPublicBaseUrl?: string | null;
+  providerProfiles?: Record<string, AiProviderProfile>;
   updatedAt?: string;
 }
 
@@ -322,6 +333,32 @@ export interface OutfitPlanVo {
   usedRealLlm: boolean;
   usedVisualReview?: boolean;
   createdAt?: string;
+}
+
+export interface RemixItemInput {
+  existingWardrobeItemId?: number;
+  name?: string;
+  category?: string;
+  subCategory?: string;
+  color?: string;
+  colorHex?: string;
+  seasons?: string[];
+  styleTags?: string[];
+  material?: string;
+  svgType?: string;
+  processedImageUrl?: string;
+  originalImageUrl?: string;
+  searchKeywords?: string;
+  remark?: string;
+}
+
+export interface CreateRemixPlanPayload {
+  themeTitle?: string;
+  sceneTag?: string;
+  sourceLabel?: string;
+  sourceImageUrl?: string;
+  aiReasoning?: string;
+  items: RemixItemInput[];
 }
 
 export interface SuggestedSwap {

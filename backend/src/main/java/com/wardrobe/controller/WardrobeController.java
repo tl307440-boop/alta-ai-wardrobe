@@ -40,6 +40,11 @@ public class WardrobeController {
         return Result.ok(wardrobeService.updateItem(UserContextHolder.getUserId(), id, req));
     }
 
+    @PostMapping("/{id}/promote")
+    public Result<WardrobeDto.ItemVo> promote(@PathVariable Long id) {
+        return Result.ok("已将该灵感草稿单品正式收入我的衣橱", wardrobeService.promoteDraftItem(UserContextHolder.getUserId(), id));
+    }
+
     @DeleteMapping("/{id}")
     public Result<Void> delete(@PathVariable Long id) {
         wardrobeService.deleteItem(UserContextHolder.getUserId(), id);

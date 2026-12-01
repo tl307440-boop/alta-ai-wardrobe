@@ -5,14 +5,24 @@ import { useWardrobeStore } from '@/stores/wardrobe';
 import { useToastStore } from '@/stores/toast';
 import { useSimulatedProgress } from '@/composables/useSimulatedProgress';
 import { AI_PROVIDER_PRESETS } from '@/utils/constants';
-import type { AiTestResult } from '@/types';
+import type { AiProviderProfile, AiTestResult } from '@/types';
 import AppIcon from './AppIcon.vue';
 import AltaProgressBar from './AltaProgressBar.vue';
 
 const AI_CFG_DRAFT_KEY = 'alta_ai_cfg_draft_v1';
 
+interface LocalProviderDraft {
+  baseUrl: string;
+  chatModel: string;
+  visionModel: string;
+  imageModel: string;
+  apiKey: string;
+}
+
 const wardrobeStore = useWardrobeStore();
 const toast = useToastStore();
+
+const localProviderDrafts = reactive<Record<string, LocalProviderDraft>>({});
 
 const form = reactive({
   providerName: 'openai-relay',
@@ -176,13 +186,53 @@ watch(
   }
 );
 
+const selectedProviderProfile = computed<AiProviderProfile | null>(() => {
+  const key = (form.providerName || '').trim().toLowerCase();
+  const fromMap = wardrobeStore.aiConfig.providerProfiles?.[key];
+  if (fromMap) return fromMap;
+  if ((wardrobeStore.aiConfig.providerName || '').trim().toLowerCase() === key) {
+    return {
+      providerName: key,
+      baseUrl: wardrobeStore.aiConfig.baseUrl,
+      hasApiKey: wardrobeStore.aiConfig.hasApiKey,
+      apiKeyMasked: wardrobeStore.aiConfig.apiKeyMasked,
+      chatModel: wardrobeStore.aiConfig.chatModel,
+      visionModel: wardrobeStore.aiConfig.visionModel,
+      imageModel: wardrobeStore.aiConfig.imageModel || 'gpt-image-1',
+    };
+  }
+  return null;
+});
+
+function hasSavedProviderProfile(providerId: string): boolean {
+  const key = providerId.trim().toLowerCase();
+  const profile = wardrobeStore.aiConfig.providerProfiles?.[key];
+  if (profile) {
+    return Boolean(profile.hasApiKey || profile.baseUrl);
+  }
+  return (wardrobeStore.aiConfig.providerName || '').trim().toLowerCase() === key && wardrobeStore.aiConfig.hasApiKey;
+}
+
+function hasSavedProviderKey(providerId: string): boolean {
+  const key = providerId.trim().toLowerCase();
+  const profile = wardrobeStore.aiConfig.providerProfiles?.[key];
+  if (profile) {
+    return Boolean(profile.hasApiKey);
+  }
+  return (wardrobeStore.aiConfig.providerName || '').trim().toLowerCase() === key && wardrobeStore.aiConfig.hasApiKey;
+}
+
 const isMainDeepSeek = computed(() => /api\.deepseek\.com/i.test(form.baseUrl));
 const effectiveVisionBase = computed(() => trimUrl(form.visionBaseUrl) || trimUrl(form.baseUrl));
 const effectiveImageBase = computed(() => trimUrl(form.imageBaseUrl) || trimUrl(form.baseUrl));
 const isImageHostUnsupported = computed(() => /api\.deepseek\.com/i.test(effectiveImageBase.value));
 
 const hasMainKeyEffective = computed(() =>
-  Boolean(form.apiKey.trim() || wardrobeStore.aiConfig.hasApiKey || wardrobeStore.aiConfig.serverDefaultAvailable)
+  Boolean(
+    form.apiKey.trim() ||
+      selectedProviderProfile.value?.hasApiKey ||
+      wardrobeStore.aiConfig.serverDefaultAvailable
+  )
 );
 const hasSavedVisionKeyForCurrent = computed(() =>
   Boolean(
@@ -235,18 +285,59 @@ const anyChannelReady = computed(() => {
 });
 
 function applyPreset(preset: (typeof AI_PROVIDER_PRESETS)[number]) {
-  form.providerName = preset.id;
-  form.baseUrl = preset.baseUrl;
-  form.chatModel = preset.chatModel;
-  const hasIndependentVision = Boolean(trimUrl(form.visionBaseUrl) || wardrobeStore.aiConfig.hasVisionApiKey || form.visionApiKey.trim());
-  if (!hasIndependentVision) {
-    form.visionModel = preset.visionModel;
+  const prevKey = (form.providerName || '').trim().toLowerCase();
+  const nextKey = preset.id.trim().toLowerCase();
+
+  // Snapshot outgoing provider's unsaved edits in memory so switching back never loses anything
+  if (prevKey && prevKey !== nextKey) {
+    localProviderDrafts[prevKey] = {
+      baseUrl: form.baseUrl,
+      chatModel: form.chatModel,
+      visionModel: form.visionModel,
+      imageModel: form.imageModel,
+      apiKey: form.apiKey,
+    };
   }
-  const hasIndependentImage = Boolean(trimUrl(form.imageBaseUrl) || wardrobeStore.aiConfig.hasImageApiKey || form.imageApiKey.trim());
+
+  form.providerName = preset.id;
+  const draft = localProviderDrafts[nextKey];
+  const saved = wardrobeStore.aiConfig.providerProfiles?.[nextKey];
+  const sameAsActiveSaved =
+    (wardrobeStore.aiConfig.providerName || '').trim().toLowerCase() === nextKey
+      ? wardrobeStore.aiConfig
+      : null;
+
+  const restoredBase = draft?.baseUrl || saved?.baseUrl || sameAsActiveSaved?.baseUrl || preset.baseUrl;
+  const restoredChat = draft?.chatModel || saved?.chatModel || sameAsActiveSaved?.chatModel || preset.chatModel;
+  const restoredVision = draft?.visionModel || saved?.visionModel || sameAsActiveSaved?.visionModel || preset.visionModel;
+  const restoredImage =
+    draft?.imageModel || saved?.imageModel || sameAsActiveSaved?.imageModel || preset.imageModel || 'gpt-image-1';
+
+  form.baseUrl = restoredBase;
+  form.chatModel = restoredChat;
+  form.apiKey = draft?.apiKey || '';
+
+  const hasIndependentVision = Boolean(
+    trimUrl(form.visionBaseUrl) || wardrobeStore.aiConfig.hasVisionApiKey || form.visionApiKey.trim()
+  );
+  if (!hasIndependentVision) {
+    form.visionModel = restoredVision;
+  }
+  const hasIndependentImage = Boolean(
+    trimUrl(form.imageBaseUrl) || wardrobeStore.aiConfig.hasImageApiKey || form.imageApiKey.trim()
+  );
   if (!hasIndependentImage) {
-    form.imageModel = preset.imageModel || 'gpt-image-1';
+    form.imageModel = restoredImage;
   }
   testResult.value = null;
+
+  if (prevKey !== nextKey && (saved?.hasApiKey || draft?.baseUrl || saved?.baseUrl)) {
+    toast.show(
+      saved?.hasApiKey
+        ? `已切回「${preset.label}」并自动恢复上次保存的地址、模型与加密 Key（点击保存生效）`
+        : `已切回「${preset.label}」并恢复上次编辑记录`
+    );
+  }
 }
 
 function fillCurrentOrigin() {
@@ -282,6 +373,10 @@ async function handleSave() {
   testResult.value = null;
   try {
     await wardrobeStore.saveAiConfig(buildSavePayload());
+    const activeKey = (form.providerName || '').trim().toLowerCase();
+    if (localProviderDrafts[activeKey]) {
+      localProviderDrafts[activeKey].apiKey = '';
+    }
     form.apiKey = '';
     form.visionApiKey = '';
     form.imageApiKey = '';
@@ -357,6 +452,7 @@ async function handleTest() {
   try {
     testResult.value = await aiConfigApi.test({
       channel: 'all',
+      providerName: form.providerName,
       baseUrl: form.baseUrl,
       apiKey: form.apiKey.trim() || undefined,
       chatModel: form.chatModel,
@@ -545,21 +641,35 @@ async function handleClearReference() {
 
     <!-- Provider Quick Presets -->
     <div>
-      <div class="text-[11.5px] font-medium text-[#666666] mb-2">主站快捷预设（点击仅更新主站；已配置独立生图/视觉端点时不会覆盖）：</div>
+      <div class="flex items-center justify-between gap-2 mb-2 flex-wrap">
+        <div class="text-[11.5px] font-medium text-[#666666]">
+          主站快捷预设（支持多站点独立存档，切换自动恢复历史地址、模型与加密 Key）：
+        </div>
+        <span class="inline-flex items-center gap-1 text-[10.5px] text-[#777777]">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+          已保存 Key
+        </span>
+      </div>
       <div class="flex flex-wrap gap-1.5">
         <button
           v-for="p in AI_PROVIDER_PRESETS"
           :key="p.id"
           type="button"
           @click="applyPreset(p)"
-          class="px-3 py-1 rounded-full text-[11.5px] font-medium border transition"
+          class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-medium border transition"
           :class="
             form.providerName === p.id
               ? 'bg-black text-white border-black'
               : 'bg-[#FAFAFA] text-[#333333] border-black/10 hover:bg-[#F2F2F2]'
           "
+          :title="hasSavedProviderProfile(p.id) ? '该站点已有存档配置，点击切换自动回填' : '点击应用此预设'"
         >
-          {{ p.label }}
+          <span
+            v-if="hasSavedProviderKey(p.id)"
+            class="w-1.5 h-1.5 rounded-full shrink-0"
+            :class="form.providerName === p.id ? 'bg-emerald-400' : 'bg-emerald-500'"
+          />
+          <span>{{ p.label }}</span>
         </button>
       </div>
     </div>
@@ -584,10 +694,13 @@ async function handleClearReference() {
       </div>
 
       <div>
-        <div class="flex items-center justify-between mb-1">
+        <div class="flex items-center justify-between mb-1 gap-2 flex-wrap">
           <label class="text-[12px] font-medium text-[#333333]">主站模型 API Key</label>
-          <span v-if="wardrobeStore.aiConfig.hasApiKey" class="font-mono text-[11px] text-emerald-700">
-            服务端已加密保存：{{ wardrobeStore.aiConfig.apiKeyMasked }}
+          <span v-if="selectedProviderProfile?.hasApiKey" class="font-mono text-[11px] text-emerald-700">
+            此站点已加密保存：{{ selectedProviderProfile.apiKeyMasked }}
+          </span>
+          <span v-else class="font-mono text-[11px] text-[#888888]">
+            此站点尚未保存 Key（原有其他站点配置仍安全保留）
           </span>
         </div>
         <div class="relative">
@@ -596,9 +709,9 @@ async function handleClearReference() {
             v-model="form.apiKey"
             :type="showKey ? 'text' : 'password'"
             :placeholder="
-              wardrobeStore.aiConfig.hasApiKey
-                ? '留空将保持已保存的加密 Key，输入新 Key 即覆盖更新'
-                : '请输入 sk-...（保存后立即在后端生效）'
+              selectedProviderProfile?.hasApiKey
+                ? '留空将沿用此站点已保存的加密 Key，输入新 Key 即覆盖更新'
+                : '请输入此站点对应的 sk-...（切换站点不会覆盖其他站点已存 Key）'
             "
             class="w-full pl-10 pr-10 py-2.5 rounded-2xl bg-[#FAFAFA] border border-black/10 focus:border-black focus:bg-white outline-none text-[13px] font-mono transition"
           />

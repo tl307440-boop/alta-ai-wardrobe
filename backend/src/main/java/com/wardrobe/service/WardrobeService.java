@@ -22,6 +22,12 @@ import java.util.stream.Collectors;
 @Service
 @RequiredArgsConstructor
 public class WardrobeService {
+    public static final String SOURCE_REMIX_DRAFT = "remix_draft";
+
+    public static boolean isRemixDraft(WardrobeItem item) {
+        return item != null && SOURCE_REMIX_DRAFT.equalsIgnoreCase(item.getSourceType());
+    }
+
     private static final Map<String, String> SEASON_CN_TO_EN = Map.of(
             "春", "spring", "夏", "summer", "秋", "autumn", "冬", "winter"
     );
@@ -36,6 +42,7 @@ public class WardrobeService {
     public List<WardrobeDto.ItemVo> listItems(Long userId, String category, String color, String season, String keyword) {
         LambdaQueryWrapper<WardrobeItem> qw = new LambdaQueryWrapper<WardrobeItem>()
                 .eq(WardrobeItem::getUserId, userId)
+                .and(w -> w.isNull(WardrobeItem::getSourceType).or().ne(WardrobeItem::getSourceType, SOURCE_REMIX_DRAFT))
                 .orderByDesc(WardrobeItem::getCreatedAt)
                 .orderByDesc(WardrobeItem::getId);
 
@@ -148,8 +155,20 @@ public class WardrobeService {
         return toVo(item);
     }
 
-    private boolean isSafeItemImageUrl(Long userId, String url) {
+    public WardrobeDto.ItemVo promoteDraftItem(Long userId, Long itemId) {
+        WardrobeItem item = requireOwnedItem(userId, itemId);
+        if (SOURCE_REMIX_DRAFT.equalsIgnoreCase(item.getSourceType())) {
+            item.setSourceType("inspo_remix");
+            item.setUpdatedAt(LocalDateTime.now());
+            wardrobeItemMapper.updateById(item);
+        }
+        return toVo(item);
+    }
+
+    public boolean isSafeItemImageUrl(Long userId, String url) {
+        if (url == null || url.isBlank()) return false;
         String trimmed = url.trim();
+        if (trimmed.contains("..") || trimmed.contains("\\")) return false;
         return trimmed.startsWith("/uploads/user_" + userId + "/")
                 || trimmed.startsWith("/alta/")
                 || trimmed.startsWith("svg://");
