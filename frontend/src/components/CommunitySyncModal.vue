@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { communityApi } from '@/api/modules';
+import { TOKEN_KEY } from '@/api/http';
 import { useAuthStore } from '@/stores/auth';
 import { useToastStore } from '@/stores/toast';
+import { copyToClipboard } from '@/utils/clipboard';
 import type { CommunityBatchIngestResult, CommunitySyncStatus } from '@/types';
 import AppIcon from './AppIcon.vue';
 
@@ -27,20 +29,36 @@ const batchTag = ref('对镜拍');
 const jsonText = ref('');
 const importing = ref(false);
 const clearing = ref(false);
+const showManualCreds = ref(false);
+
+const activeToken = computed(() => {
+  if (authStore.token) return authStore.token;
+  if (typeof window === 'undefined') return '';
+  try {
+    return window.localStorage.getItem(TOKEN_KEY) || window.sessionStorage.getItem(TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+});
 
 watch(
   () => props.open,
   async (val) => {
-    if (!val) return;
+    if (!val) {
+      showManualCreds.value = false;
+      return;
+    }
     if (props.initialImportMode) {
       mode.value = 'json';
-      try {
-        const clip = await navigator.clipboard.readText();
-        if (clip && clip.trim().startsWith('[')) {
-          jsonText.value = clip.trim();
+      if (typeof window !== 'undefined' && window.isSecureContext && navigator.clipboard?.readText) {
+        try {
+          const clip = await navigator.clipboard.readText();
+          if (clip && clip.trim().startsWith('[')) {
+            jsonText.value = clip.trim();
+          }
+        } catch {
+          // User can paste manually if clipboard permission is not granted
         }
-      } catch {
-        // User can paste manually if clipboard permission is not granted
       }
     } else {
       mode.value = 'bookmark';
@@ -63,7 +81,7 @@ const backendDirectUrl = computed(() => {
 });
 
 const bookmarkletHref = computed(() => {
-  const token = authStore.token || '';
+  const token = activeToken.value;
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173';
   const apiUrl = `${origin}/api/community/ingest`;
   const script = `(function(){
@@ -119,12 +137,22 @@ const bookmarkletHref = computed(() => {
 });
 
 async function copyText(text: string, label: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    toast.show(`已复制${label}`);
-  } catch {
-    toast.show(`请手动复制${label}`);
+  if (!text) {
+    toast.show(`当前没有可用的${label}，请先登录`);
+    return;
   }
+  const ok = await copyToClipboard(text);
+  if (ok) {
+    toast.show(`已复制${label}`);
+  } else {
+    showManualCreds.value = true;
+    toast.show(`浏览器限制自动剪贴板，请在下方明文框点击全选并 Ctrl+C 复制${label}`);
+  }
+}
+
+function selectInputText(event: Event) {
+  const input = event.target as HTMLInputElement | null;
+  input?.select();
 }
 
 async function submitJsonImport() {
@@ -259,12 +287,46 @@ async function handleClearSynced() {
                 </button>
                 <button
                   type="button"
-                  @click="copyText(authStore.token || '', '登录 Token')"
+                  @click="copyText(activeToken, '登录 Token')"
                   class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black text-white text-[12px] font-medium hover:bg-black/85 transition"
                 >
                   <AppIcon name="copy" :size="12" />
                   一键复制登录 Token
                 </button>
+                <button
+                  type="button"
+                  @click="showManualCreds = !showManualCreds"
+                  class="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-white border border-black/15 hover:border-black text-[12px] text-[#666666] hover:text-black transition"
+                >
+                  {{ showManualCreds ? '收起明文' : '显示明文手动复制' }}
+                </button>
+              </div>
+              <div
+                v-if="showManualCreds"
+                class="mt-2 rounded-xl bg-white border border-black/10 p-3 space-y-2"
+              >
+                <div class="space-y-1">
+                  <div class="text-[11px] text-[#666666]">后端地址（点击输入框自动全选，按 Ctrl+C 复制）</div>
+                  <input
+                    type="text"
+                    readonly
+                    :value="backendDirectUrl"
+                    @click="selectInputText"
+                    @focus="selectInputText"
+                    class="w-full rounded-lg bg-[#FAFAFA] border border-black/10 px-2.5 py-1.5 text-[12px] font-mono text-black focus:outline-none focus:border-black"
+                  />
+                </div>
+                <div class="space-y-1">
+                  <div class="text-[11px] text-[#666666]">当前登录 Token</div>
+                  <input
+                    type="text"
+                    readonly
+                    :value="activeToken || '未检测到登录 Token，请重新登录后再试'"
+                    @click="selectInputText"
+                    @focus="selectInputText"
+                    class="w-full rounded-lg bg-[#FAFAFA] border border-black/10 px-2.5 py-1.5 text-[12px] font-mono text-black focus:outline-none focus:border-black"
+                  />
+                </div>
               </div>
             </div>
 

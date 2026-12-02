@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import type { BoundingBox, ExternalSearchLink } from '@/types';
 import { cropImageRegion } from '@/utils/crop';
+import { copyToClipboard } from '@/utils/clipboard';
 import { useToastStore } from '@/stores/toast';
 import AppIcon from './AppIcon.vue';
 
@@ -112,10 +113,10 @@ function pillClasses(platform: string) {
 }
 
 async function copyQuery() {
-  try {
-    await navigator.clipboard.writeText(effectiveQuery.value);
+  const ok = await copyToClipboard(effectiveQuery.value);
+  if (ok) {
     toast.show(`已复制搜同款词「${effectiveQuery.value}」`);
-  } catch {
+  } else {
     toast.show('请手动复制输入框关键词');
   }
 }
