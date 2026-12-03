@@ -7,6 +7,7 @@ import type {
   HistoryRecord,
   OutfitCritiqueResult,
   OutfitPlanVo,
+  ReferencePieceInput,
   TryOnJob,
   TryOnResult,
 } from '@/types';
@@ -17,6 +18,7 @@ import { useToastStore } from './toast';
 const LAST_PLAN_ID_KEY = 'alta_last_lookbook_plan_id';
 const ACTIVE_TRYON_JOB_KEY = 'alta_active_tryon_job_id';
 const OOTD_DRAFT_KEY = 'alta_ootd_checkin_draft_v1';
+const RESTYLE_ORIGIN_KEY = 'alta_lookbook_restyle_origin';
 
 const RECOMMEND_STAGES = [
   { at: 0, label: '正在综合实时天气、温差与个人风格权重…' },
@@ -58,6 +60,41 @@ export const useLookbookStore = defineStore('lookbook', () => {
   const anchorItemId = ref<number | null>(null);
   const selectedCalendarDate = ref<string>('');
   const refineInput = ref<string>('');
+
+  function restoreRestyleOrigin(): { postId: number; title?: string; coverImageUrl?: string } | null {
+    try {
+      const raw = sessionStorage.getItem(RESTYLE_ORIGIN_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.postId === 'number' && parsed.postId > 0) {
+        return parsed;
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return null;
+  }
+
+  const restyleOrigin = ref<{ postId: number; title?: string; coverImageUrl?: string } | null>(
+    restoreRestyleOrigin()
+  );
+
+  function setRestyleOrigin(origin: { postId: number; title?: string; coverImageUrl?: string } | null) {
+    restyleOrigin.value = origin;
+    try {
+      if (origin && origin.postId > 0) {
+        sessionStorage.setItem(RESTYLE_ORIGIN_KEY, JSON.stringify(origin));
+      } else {
+        sessionStorage.removeItem(RESTYLE_ORIGIN_KEY);
+      }
+    } catch {
+      // Ignore storage error
+    }
+  }
+
+  function clearRestyleOrigin() {
+    setRestyleOrigin(null);
+  }
 
   const generatingStage = useSimulatedProgress(RECOMMEND_STAGES, 10000);
   const critiqueProgress = useSimulatedProgress(CRITIQUE_STAGES, 12000);
@@ -373,7 +410,7 @@ export const useLookbookStore = defineStore('lookbook', () => {
   }
 
   async function generateRecommendation(overrides?: {
-    triggerType?: 'daily_weather' | 'nl_query' | 'anchor_item';
+    triggerType?: 'daily_weather' | 'nl_query' | 'anchor_item' | 'inspiration_restyle';
     sceneTag?: string;
     userQuery?: string;
     anchorItemId?: number | null;
@@ -381,6 +418,9 @@ export const useLookbookStore = defineStore('lookbook', () => {
     basePlanId?: number;
     reviveIdle?: boolean;
     excludeItemIds?: number[];
+    sourcePostId?: number;
+    inspirationImageUrl?: string;
+    referencePieces?: ReferencePieceInput[];
   }) {
     const wardrobeStore = useWardrobeStore();
     const isRefine = Boolean(overrides?.refineInstruction);
@@ -418,6 +458,9 @@ export const useLookbookStore = defineStore('lookbook', () => {
         weatherCity: w.city,
         reviveIdle: overrides?.reviveIdle ?? reviveIdle.value,
         excludeItemIds: overrides?.excludeItemIds,
+        sourcePostId: overrides?.sourcePostId,
+        inspirationImageUrl: overrides?.inspirationImageUrl,
+        referencePieces: overrides?.referencePieces,
       };
 
       if (isRefine) {
@@ -816,6 +859,9 @@ export const useLookbookStore = defineStore('lookbook', () => {
     anchorItemId,
     selectedCalendarDate,
     refineInput,
+    restyleOrigin,
+    setRestyleOrigin,
+    clearRestyleOrigin,
     critiqueByPlanId,
     critiqueByHistoryId,
     critiquingPlanId,

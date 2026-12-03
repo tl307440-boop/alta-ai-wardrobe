@@ -5,7 +5,7 @@ import { wardrobeApi, visionApi } from '@/api/modules';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useLookbookStore } from '@/stores/lookbook';
 import { useToastStore } from '@/stores/toast';
-import { CATEGORY_OPTIONS, COLOR_SWATCHES } from '@/utils/constants';
+import { CATEGORY_OPTIONS, COLOR_SWATCHES, SUB_CATEGORY_PRESETS } from '@/utils/constants';
 import { getThumbUrl } from '@/utils/mediaThumb';
 import type { HistoryRecord } from '@/types';
 import AppIcon from './AppIcon.vue';
@@ -451,6 +451,22 @@ function jumpToCalendar(date: string) {
                   :class="form.category === cat.key ? 'bg-black text-white' : 'bg-[#F5F5F5] text-[#333333] hover:bg-[#EBEBEB]'"
                 >
                   {{ cat.label }}
+                </button>
+              </div>
+              <div v-if="SUB_CATEGORY_PRESETS[form.category]?.length" class="flex flex-wrap gap-1.5 pt-0.5">
+                <button
+                  v-for="sub in SUB_CATEGORY_PRESETS[form.category]"
+                  :key="sub"
+                  type="button"
+                  @click="form.subCategory = form.subCategory === sub ? '' : sub"
+                  class="px-2.5 py-0.5 rounded-full text-[11px] border transition"
+                  :class="
+                    form.subCategory === sub
+                      ? 'bg-black text-white border-black font-medium'
+                      : 'bg-white text-[#555555] border-black/[0.08] hover:border-black/30'
+                  "
+                >
+                  {{ sub }}
                 </button>
               </div>
               <input

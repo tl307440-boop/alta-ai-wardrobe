@@ -27,6 +27,7 @@ import {
   SCAN_OUTFIT_SAMPLE,
   SCAN_SAMPLES,
   SEASON_OPTIONS,
+  SUB_CATEGORY_PRESETS,
   categoryLabel,
   platformBadgeClass,
 } from '@/utils/constants';
@@ -1113,6 +1114,7 @@ async function saveSelectedPieces() {
       await wardrobeStore.createItem({
         name: p.name.trim() || '未命名衣物',
         category: p.category,
+        subCategory: p.subCategory?.trim() || undefined,
         color: p.color,
         colorHex: p.colorHex,
         seasons: p.seasons.length ? [...p.seasons] : ['春', '秋'],
@@ -2024,6 +2026,25 @@ function sleep(ms: number) {
                       "
                     >
                       {{ cat.label }}
+                    </button>
+                  </div>
+                  <div v-if="SUB_CATEGORY_PRESETS[p.category]?.length" class="flex flex-wrap gap-1 mt-1.5">
+                    <button
+                      v-for="sub in SUB_CATEGORY_PRESETS[p.category]"
+                      :key="sub"
+                      type="button"
+                      @click="
+                        p.subCategory = p.subCategory === sub ? '' : sub;
+                        p.corrected = true;
+                      "
+                      class="px-2 py-0.5 rounded-full text-[10.5px] border transition"
+                      :class="
+                        p.subCategory === sub
+                          ? 'bg-black text-white border-black font-medium'
+                          : 'bg-white text-[#666666] border-black/[0.08] hover:border-black/30'
+                      "
+                    >
+                      {{ sub }}
                     </button>
                   </div>
                 </div>

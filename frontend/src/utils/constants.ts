@@ -8,6 +8,81 @@ export const CATEGORY_OPTIONS = [
   { key: 'accessory', label: '配饰', barColor: '#DCDCDC' },
 ];
 
+export const SUB_CATEGORY_PRESETS: Record<string, string[]> = {
+  outerwear: ['西装外套', '短款开衫', '风衣', '毛呢大衣', '夹克', '针织开衫'],
+  top: ['针织打底', '衬衫', 'T恤', '一字肩上衣', '吊带/背心', '卫衣'],
+  dress: ['吊带连衣裙', '针织连衣裙', '收腰连衣裙', 'A字连衣裙', 'JSK背带裙'],
+  bottom: ['半身短裙', '百褶短裙', '半身长裙', '直筒牛仔裤', '阔腿长裤', '短裤'],
+  shoes: ['高跟鞋', '过膝长靴', '短靴', '乐福鞋', '玛丽珍鞋', '德训/板鞋', '凉鞋'],
+  bag: ['腋下包', '链条包', '托特大包', '斜挎小包', '手提包'],
+  accessory: [
+    '丝袜/过膝袜',
+    '耳环/耳饰',
+    '发饰/发夹',
+    '项链/颈饰',
+    '手链/手镯',
+    '戒指',
+    '帽子',
+    '围巾/丝巾',
+    '眼镜/墨镜',
+    '腰带',
+    '胸针/挂饰',
+    '其他配饰',
+  ],
+};
+
+export function resolveItemSubType(
+  category: string,
+  name?: string,
+  subCategory?: string
+): string | null {
+  const cat = (category || '').trim().toLowerCase();
+  const hay = `${name || ''} ${subCategory || ''}`.toLowerCase();
+  if (cat === 'accessory') {
+    if (/丝袜|黑丝|白丝|过膝袜|长筒袜|连裤袜|打底袜|渔网|吊带袜|堆堆袜|中筒袜|袜/.test(hay)) {
+      return 'hosiery';
+    }
+    if (/耳环|耳钉|耳饰|耳夹|耳坠/.test(hay)) return 'earring';
+    if (/发夹|发卡|发饰|发箍|发圈|发带|头饰|抓夹|鲨鱼夹|蝴蝶结发/.test(hay)) return 'hair';
+    if (/项链|颈链|锁骨链|吊坠|choker/.test(hay)) return 'necklace';
+    if (/手链|手镯|手串|腕表|手表/.test(hay)) return 'bracelet';
+    if (/戒指|指环/.test(hay)) return 'ring';
+    if (/帽/.test(hay)) return 'hat';
+    if (/围巾|丝巾|披肩/.test(hay)) return 'scarf';
+    if (/墨镜|太阳镜|眼镜/.test(hay)) return 'eyewear';
+    if (/腰带|皮带/.test(hay)) return 'belt';
+    if (/胸针|别针|挂饰/.test(hay)) return 'brooch';
+    return null;
+  }
+  if (cat === 'bottom') {
+    if (/裙/.test(hay)) return 'skirt';
+    if (/短裤|热裤|五分裤/.test(hay)) return 'shorts';
+    if (/裤/.test(hay)) return 'pants';
+    return null;
+  }
+  if (cat === 'shoes') {
+    if (/高跟|细跟|猫跟|粗跟高跟/.test(hay)) return 'heels';
+    if (/靴/.test(hay)) return 'boots';
+    if (/运动|德训|板鞋|帆布|老爹鞋|球鞋/.test(hay)) return 'sneakers';
+    if (/凉鞋|拖鞋/.test(hay)) return 'sandals';
+    if (/乐福|玛丽珍|单鞋|平底|芭蕾/.test(hay)) return 'flats';
+    return null;
+  }
+  return null;
+}
+
+export function inferSlotLabel(category: string, subCategory?: string): string {
+  const sub = (subCategory || '').trim();
+  if (category === 'accessory' && sub) {
+    if (/丝袜|过膝袜|袜/.test(sub)) return '袜饰';
+    return sub.split('/')[0];
+  }
+  if (category === 'bag' && sub) {
+    return sub.split('/')[0];
+  }
+  return categoryLabel(category);
+}
+
 export function resolveWardrobeSubGroup(item: {
   category: string;
   subCategory?: string;
@@ -16,7 +91,9 @@ export function resolveWardrobeSubGroup(item: {
   const hay = `${item.name || ''} ${item.subCategory || ''}`.toLowerCase();
   if (item.category === 'accessory') {
     if (/丝袜|过膝袜|渔网|吊带袜|堆堆袜|袜/.test(hay)) return '丝袜与袜饰';
-    if (/项链|耳环|耳钉|耳饰|手镯|手链|戒指|胸针|珠宝/.test(hay)) return '首饰';
+    if (/耳环|耳钉|耳饰|耳夹|耳坠/.test(hay)) return '耳环与耳饰';
+    if (/发夹|发卡|发饰|发箍|发圈|发带|头饰|抓夹|鲨鱼夹/.test(hay)) return '发饰与发夹';
+    if (/项链|颈链|锁骨链|手镯|手链|手串|戒指|胸针|珠宝/.test(hay)) return '项链与手饰';
     if (/帽|围巾|丝巾|披肩|墨镜|太阳镜|眼镜|腰带|皮带|腕表|手表/.test(hay)) return '帽围与眼镜';
     return '其他配饰';
   }
@@ -43,6 +120,14 @@ export const COLOR_SWATCHES = [
   { name: '牛仔蓝', hex: '#3B5372', light: false },
   { name: '雾霾蓝', hex: '#6F869C', light: false },
   { name: '炭黑', hex: '#262628', light: false },
+  { name: '薄荷绿', hex: '#7FD8BE', light: true },
+  { name: '橄榄绿', hex: '#6E7F52', light: false },
+  { name: '淡粉', hex: '#F4C2CE', light: true },
+  { name: '酒红', hex: '#5E182E', light: false },
+  { name: '浅灰', hex: '#B8BCC2', light: true },
+  { name: '浅黄', hex: '#F2DF9B', light: true },
+  { name: '浅紫', hex: '#C8B8E0', light: true },
+  { name: '银色', hex: '#D4D7DC', light: true },
 ];
 
 export const ALL_STYLE_OPTIONS = [

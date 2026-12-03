@@ -21,6 +21,7 @@ export interface ScanPiece {
   newTag: string;
   name: string;
   category: string;
+  subCategory?: string;
   color: string;
   colorHex: string;
   seasons: string[];
@@ -55,6 +56,7 @@ interface SerializedScanPiece {
   corrected: boolean;
   name: string;
   category: string;
+  subCategory?: string;
   color: string;
   colorHex: string;
   seasons: string[];
@@ -170,6 +172,7 @@ export const useVisionStore = defineStore('vision', () => {
         corrected: p.corrected,
         name: p.name,
         category: p.category,
+        subCategory: p.subCategory || '',
         color: p.color,
         colorHex: p.colorHex,
         seasons: [...p.seasons],
@@ -227,6 +230,7 @@ export const useVisionStore = defineStore('vision', () => {
         newTag: '',
         name: sp.name,
         category: sp.category,
+        subCategory: sp.subCategory || '',
         color: sp.color,
         colorHex: sp.colorHex,
         seasons: sp.seasons || ['春', '秋'],

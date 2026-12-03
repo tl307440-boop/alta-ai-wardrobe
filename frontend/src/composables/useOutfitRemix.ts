@@ -32,6 +32,7 @@ export interface SendRemixOptions {
   aiReasoning?: string;
   candidates: RemixDraftCandidate[];
   targetMode?: 'collage' | 'tryon';
+  fromPostId?: number;
   onBeforeNavigate?: () => void;
 }
 
@@ -134,9 +135,13 @@ export function useOutfitRemix() {
 
       options.onBeforeNavigate?.();
       const targetMode = options.targetMode || 'collage';
+      const query: Record<string, string> = { mode: targetMode, planId: String(plan.id) };
+      if (options.fromPostId) {
+        query.fromPostId = String(options.fromPostId);
+      }
       await router.push({
         path: '/lookbook',
-        query: { mode: targetMode, planId: String(plan.id) },
+        query,
       });
       toast.show(`已将 ${plan.slots.length} 件抠图单品送入画板（灵感草稿不污染正式衣橱，可直接自由拼贴或 AI 试穿）`);
       return plan;

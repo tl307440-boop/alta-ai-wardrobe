@@ -88,6 +88,19 @@ const activeLookAutoCutout = ref(false);
 function openPostDetail(postId: number, autoCutout = false) {
   activePostAutoCutout.value = autoCutout;
   activePostId.value = postId;
+  if (String(route.query.postId || '') !== String(postId)) {
+    router.replace({ path: '/inspo', query: { ...route.query, postId: String(postId) } });
+  }
+}
+
+function closePostDetail() {
+  activePostId.value = null;
+  activePostAutoCutout.value = false;
+  if (route.query.postId) {
+    const nextQuery = { ...route.query };
+    delete nextQuery.postId;
+    router.replace({ path: '/inspo', query: nextQuery });
+  }
 }
 const activePiece = ref<InspoLookPiece | null>(null);
 const failedImgs = ref<Record<string, boolean>>({});
@@ -248,12 +261,31 @@ onMounted(() => {
   fetchSyncStatus();
   fetchRealFeed();
   fetchBrandsAndTop();
+  const qPostId = Number(route.query.postId);
+  if (qPostId > 0) {
+    activePostAutoCutout.value = false;
+    activePostId.value = qPostId;
+  }
   if (route.query.syncImport === '1') {
     syncInitialImport.value = true;
     syncModalOpen.value = true;
     router.replace({ path: '/inspo' });
   }
 });
+
+watch(
+  () => route.query.postId,
+  (val) => {
+    const qPostId = Number(val);
+    if (qPostId > 0 && activePostId.value !== qPostId) {
+      activePostAutoCutout.value = false;
+      activePostId.value = qPostId;
+    } else if (!val && activePostId.value !== null) {
+      activePostId.value = null;
+      activePostAutoCutout.value = false;
+    }
+  }
+);
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 watch(searchQuery, () => {
@@ -1128,10 +1160,7 @@ function markFailed(key: string) {
     <CommunityPostModal
       :post-id="activePostId"
       :auto-cutout="activePostAutoCutout"
-      @close="
-        activePostId = null;
-        activePostAutoCutout = false;
-      "
+      @close="closePostDetail"
       @liked-updated="syncLikedFromModal"
       @deleted="handlePostDeleted"
       @open-post="(id) => openPostDetail(id, false)"

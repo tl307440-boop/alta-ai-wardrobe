@@ -322,6 +322,7 @@ export interface OutfitPlanVo {
   sceneTag: string;
   weatherSnapshot?: WeatherInfo;
   userQuery?: string;
+  inspirationImageUrl?: string | null;
   slots: PlanSlot[];
   missingItems: MissingSlot[];
   recommendedProducts: ProductItem[];
@@ -333,6 +334,15 @@ export interface OutfitPlanVo {
   usedRealLlm: boolean;
   usedVisualReview?: boolean;
   createdAt?: string;
+}
+
+export interface ReferencePieceInput {
+  name?: string;
+  category?: string;
+  subCategory?: string;
+  color?: string;
+  colorHex?: string;
+  matchedWardrobeItemId?: number | null;
 }
 
 export interface RemixItemInput {
@@ -623,6 +633,7 @@ export interface CommunityWornItem {
   id: string;
   name: string;
   category: string;
+  subCategory?: string;
   slotLabel: string;
   color: string;
   colorHex: string;
@@ -632,6 +643,7 @@ export interface CommunityWornItem {
   imageUrl?: string;
   svgType?: string;
   bbox?: BoundingBox | null;
+  matchedWardrobeItemId?: number | null;
   matchedWardrobeName?: string | null;
   similarity?: number;
   externalLinks?: ExternalSearchLink[];
@@ -830,6 +842,8 @@ export interface CommunityRestyleResult {
   restylesCount: number;
   promptQuery: string;
   styleTags: string[];
+  coverImageUrl?: string;
+  referencePieces?: CommunityWornItem[];
 }
 
 export interface AiAsyncJob<T = any> {

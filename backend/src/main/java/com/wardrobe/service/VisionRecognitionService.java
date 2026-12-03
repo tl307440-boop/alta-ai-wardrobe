@@ -201,7 +201,7 @@ public class VisionRecognitionService {
         String svgType = wardrobeService.inferSvgType(category, name);
 
         MatchResult dup = findBestWardrobeMatch(userWardrobe,
-                new RawDetectedPiece(categoryToLabel(category), name, category, color, colorHex, svgType,
+                new RawDetectedPiece(categoryToLabel(category), name, category, subCategory, color, colorHex, svgType,
                         tags, name + " " + color, 50, 50, null));
         // For wardrobe ingestion, only treat as a near-duplicate when silhouette AND color genuinely match (>= 92)
         if (dup != null && dup.similarity < 92) {
@@ -342,6 +342,20 @@ public class VisionRecognitionService {
                                                                     String material,
                                                                     String styleTags,
                                                                     boolean removeWhiteBg) {
+        return reconstructGarmentFlatLay(userId, file, cropFile, cutoutFile, name, category, null, color, material, styleTags, removeWhiteBg);
+    }
+
+    public VisionDto.FlatLayReconstructVo reconstructGarmentFlatLay(Long userId,
+                                                                    MultipartFile file,
+                                                                    MultipartFile cropFile,
+                                                                    MultipartFile cutoutFile,
+                                                                    String name,
+                                                                    String category,
+                                                                    String subCategory,
+                                                                    String color,
+                                                                    String material,
+                                                                    String styleTags,
+                                                                    boolean removeWhiteBg) {
         StorageService.StoredImage validatedSource = storageService.validateImageOnly(file);
         StorageService.StoredImage validatedCutout = null;
         if (cutoutFile != null && !cutoutFile.isEmpty()) {
@@ -360,7 +374,7 @@ public class VisionRecognitionService {
             }
         }
         return reconstructGarmentFlatLayValidated(userId, validatedSource, validatedCrop, validatedCutout,
-                name, category, color, material, styleTags, removeWhiteBg, null);
+                name, category, subCategory, color, material, styleTags, removeWhiteBg, null);
     }
 
     /**
@@ -378,6 +392,22 @@ public class VisionRecognitionService {
                                                                              String styleTags,
                                                                              boolean removeWhiteBg,
                                                                              BiConsumer<String, Integer> stageReporter) {
+        return reconstructGarmentFlatLayValidated(userId, validatedSource, validatedCrop, validatedCutout,
+                name, category, null, color, material, styleTags, removeWhiteBg, stageReporter);
+    }
+
+    public VisionDto.FlatLayReconstructVo reconstructGarmentFlatLayValidated(Long userId,
+                                                                             StorageService.StoredImage validatedSource,
+                                                                             StorageService.StoredImage validatedCrop,
+                                                                             StorageService.StoredImage validatedCutout,
+                                                                             String name,
+                                                                             String category,
+                                                                             String subCategory,
+                                                                             String color,
+                                                                             String material,
+                                                                             String styleTags,
+                                                                             boolean removeWhiteBg,
+                                                                             BiConsumer<String, Integer> stageReporter) {
         if (validatedSource == null || validatedSource.bytes() == null || validatedSource.bytes().length == 0) {
             throw new BusinessException(ErrorCode.IMAGE_INVALID, "请上传有效服装图片后再进行棚拍重建");
         }
@@ -388,8 +418,9 @@ public class VisionRecognitionService {
         }
 
         String safeName = (name != null && !name.isBlank()) ? name.trim() : "目标服装单品";
-        String normCat = wardrobeService.normalizeCategory(category != null ? category : "top");
+        String normCat = wardrobeService.refineCategory(category != null ? category : "top", subCategory, safeName, styleTags);
         String catLabel = categoryToLabel(normCat);
+        String safeSubCategory = inferSubCategoryLabel(normCat, safeName, subCategory);
         String safeColor = (color != null && !color.isBlank()) ? color.trim() : "";
         String safeMaterial = (material != null && !material.isBlank()) ? material.trim() : "";
         String safeStyles = (styleTags != null && !styleTags.isBlank()) ? styleTags.trim() : "";
@@ -411,14 +442,14 @@ public class VisionRecognitionService {
 
         if (stageReporter != null) stageReporter.accept("正在提取服装视觉锚点…", 22);
         MultimodalLlmClient.FlatLayVisualAnchor anchor = llmClient.describeGarmentForFlatLay(
-                creds, primaryDataUri, safeName, catLabel, safeColor, "cutout_only".equals(refMode));
-        log.info("Starting flat-lay reconstruction: item={}, category={}, refMode={}, grayBg={}, grounded={}",
-                safeName, normCat, refMode, primaryCond.usedGrayBackdrop(), anchor != null);
+                creds, primaryDataUri, safeName, catLabel, safeSubCategory, safeColor, "cutout_only".equals(refMode));
+        log.info("Starting flat-lay reconstruction: item={}, category={}, subCategory={}, refMode={}, grayBg={}, grounded={}",
+                safeName, normCat, safeSubCategory, refMode, primaryCond.usedGrayBackdrop(), anchor != null);
 
         String zhPrompt = buildFlatLayPromptZh(
-                safeName, catLabel, safeColor, safeMaterial, safeStyles, refMode, primaryCond.usedGrayBackdrop(), anchor);
+                safeName, normCat, catLabel, safeSubCategory, safeColor, safeMaterial, safeStyles, refMode, primaryCond.usedGrayBackdrop(), anchor);
         String generalPrompt = buildFlatLayPromptBilingual(
-                safeName, catLabel, safeColor, safeMaterial, safeStyles, refMode, primaryCond.usedGrayBackdrop(), anchor);
+                safeName, normCat, catLabel, safeSubCategory, safeColor, safeMaterial, safeStyles, refMode, primaryCond.usedGrayBackdrop(), anchor);
 
         if (stageReporter != null) stageReporter.accept("正在调用 AI 重绘平整棚拍图…", 52);
         byte[] generatedBytes = null;
@@ -491,27 +522,39 @@ public class VisionRecognitionService {
                 .build();
     }
 
-    private String buildFlatLayPromptZh(String name, String catLabel, String color, String material,
+    private String buildFlatLayPromptZh(String name, String normCat, String catLabel, String subCategory,
+                                        String color, String material,
                                         String styleTags, String refMode, boolean usedGrayBackdrop,
                                         MultimodalLlmClient.FlatLayVisualAnchor anchor) {
         StringBuilder sb = new StringBuilder();
         sb.append("电商级服装单品高保真棚拍平铺修复（Studio Flat-Lay Restoration）。\n");
+        String targetDesc = catLabel + (subCategory != null && !subCategory.isBlank() ? "（" + subCategory + "）" : "") + "「" + name + "」";
         if ("cutout_only".equals(refMode)) {
             sb.append("图1中已经是独立抠出的唯一目标单品，请严格以图1中的单品本体为基准，进行商业棚拍平铺修复。目标单品：")
-                    .append(catLabel).append("「").append(name).append("」");
+                    .append(targetDesc);
         } else if ("crop_only".equals(refMode)) {
             sb.append("请仅从图1局部截图中提取出这唯一一件目标单品：")
-                    .append(catLabel).append("「").append(name).append("」")
+                    .append(targetDesc)
                     .append("，彻底剔除截图边缘的皮肤、背景及其他多余单品。");
         } else {
             sb.append("请仅从图1全身穿搭照中提取出这唯一一件目标单品：")
-                    .append(catLabel).append("「").append(name).append("」")
+                    .append(targetDesc)
                     .append("，彻底去除模特人体（头、发、颈、手臂、腿）、背景与其他衣物配饰。");
         }
         if (!color.isBlank()) sb.append("，参考色系：").append(color);
         if (!material.isBlank()) sb.append("，材质：").append(material);
         if (!styleTags.isBlank()) sb.append("，风格：").append(styleTags);
         sb.append("。\n");
+
+        if ("accessory".equals(normCat)) {
+            String subType = resolveItemSubType(normCat, name, subCategory);
+            if ("hosiery".equals(subType)) {
+                sb.append("配饰专项棚拍规则（丝袜/过膝袜）：必须平铺摆拍为一双完整对称的袜子/过膝丝袜，清晰展示完整袜筒长度、袜口蕾丝或收口细节以及图1真实的薄透感与色调；严禁出现大腿、小腿、脚部皮肤、高跟鞋或短裙。\n");
+            } else if ("earring".equals(subType) || "hair".equals(subType) || "necklace".equals(subType)
+                    || "bracelet".equals(subType) || "ring".equals(subType) || "brooch".equals(subType)) {
+                sb.append("配饰专项棚拍规则（首饰/发饰）：必须以微距静物商业棚拍视角居中呈现该独立饰品本体（如成对耳环/蝴蝶结发夹/项链/手链），清晰还原珍珠/金属/丝带光泽与扣饰结构；严禁出现头发、耳朵、面部、手部、手机或衣物。\n");
+            }
+        }
 
         if (usedGrayBackdrop) {
             sb.append("图1当前置于浅灰纯色底上以清晰展示浅色轮廓，输出时请将背景替换为100%纯白（#FFFFFF）并忠实保留该单品原本的浅色调与边缘轮廓。\n");
@@ -542,17 +585,28 @@ public class VisionRecognitionService {
         return sb.toString();
     }
 
-    private String buildFlatLayPromptBilingual(String name, String catLabel, String color, String material,
+    private String buildFlatLayPromptBilingual(String name, String normCat, String catLabel, String subCategory,
+                                               String color, String material,
                                                String styleTags, String refMode, boolean usedGrayBackdrop,
                                                MultimodalLlmClient.FlatLayVisualAnchor anchor) {
         StringBuilder sb = new StringBuilder();
         sb.append("High-fidelity commercial e-commerce studio flat-lay restoration. ");
+        String targetDesc = catLabel + (subCategory != null && !subCategory.isBlank() ? " (" + subCategory + ")" : "") + " \"" + name + "\"";
         if ("cutout_only".equals(refMode)) {
-            sb.append("Image 1 already contains ONLY the isolated target item: ").append(catLabel).append(" \"").append(name).append("\". ")
+            sb.append("Image 1 already contains ONLY the isolated target item: ").append(targetDesc).append(". ")
                     .append("Keep the exact garment pixels, silhouette, neckline, color, and construction of Image 1 intact, ");
         } else {
-            sb.append("From Image 1, isolate ONLY this single target item: ").append(catLabel).append(" \"").append(name).append("\", ")
-                    .append("and completely remove any human skin, hair, neck, arms, other garments, necklaces, bags, hangers, and backgrounds. ");
+            sb.append("From Image 1, isolate ONLY this single target item: ").append(targetDesc).append(", ")
+                    .append("and completely remove any human skin, hair, neck, arms, legs, other garments, necklaces, bags, hangers, and backgrounds. ");
+        }
+        if ("accessory".equals(normCat)) {
+            String subType = resolveItemSubType(normCat, name, subCategory);
+            if ("hosiery".equals(subType)) {
+                sb.append("Accessory rule (hosiery/stockings): render as a complete, neatly laid-flat matched pair of stockings or over-the-knee socks showing full length, top cuff/lace edge, and exact color/sheerness from Image 1, with ZERO legs, feet, shoes, or skin. ");
+            } else if ("earring".equals(subType) || "hair".equals(subType) || "necklace".equals(subType)
+                    || "bracelet".equals(subType) || "ring".equals(subType) || "brooch".equals(subType)) {
+                sb.append("Accessory rule (jewelry/hair accessory): render as a crisp centered macro product still-life of ONLY this accessory piece(s) on #FFFFFF, with ZERO hair, face, ears, hands, phone, or clothing. ");
+            }
         }
         if (!color.isBlank()) sb.append("(color: ").append(color).append(") ");
         if (!material.isBlank()) sb.append("(material: ").append(material).append(") ");
@@ -820,10 +874,20 @@ public class VisionRecognitionService {
                                                     String name,
                                                     String color,
                                                     String svgType) {
+        return matchWornItemToWardrobe(viewerWardrobe, category, null, name, color, svgType);
+    }
+
+    public MatchScoreResult matchWornItemToWardrobe(List<WardrobeItem> viewerWardrobe,
+                                                    String category,
+                                                    String subCategory,
+                                                    String name,
+                                                    String color,
+                                                    String svgType) {
         if (viewerWardrobe == null || viewerWardrobe.isEmpty()) {
             return null;
         }
-        String normCat = wardrobeService.normalizeCategory(category != null ? category : "top");
+        String normCat = wardrobeService.refineCategory(category != null ? category : "top", subCategory, name, null);
+        String resolvedSub = inferSubCategoryLabel(normCat, name, subCategory);
         String normSvg = (svgType != null && !svgType.isBlank())
                 ? svgType
                 : wardrobeService.inferSvgType(normCat, name != null ? name : "");
@@ -831,6 +895,7 @@ public class VisionRecognitionService {
                 categoryToLabel(normCat),
                 name != null ? name : "单品",
                 normCat,
+                resolvedSub,
                 color != null ? color : "米白",
                 resolveColorHex(color),
                 normSvg,
@@ -900,17 +965,26 @@ public class VisionRecognitionService {
         int[][] defaultCoords = {{26, 26}, {74, 24}, {30, 68}, {75, 74}, {50, 48}};
         if (arr.isArray()) {
             for (JsonNode n : arr) {
-                String cat = wardrobeService.normalizeCategory(n.path("category").asText("top"));
                 String name = n.path("name").asText("拆解单品");
-                String color = n.path("color").asText("燕麦");
-                String hex = n.path("colorHex").asText(resolveColorHex(color));
+                String rawSubCat = n.path("subCategory").asText("");
                 List<String> tags = new ArrayList<>();
                 if (n.path("styleTags").isArray()) n.path("styleTags").forEach(t -> tags.add(t.asText()));
+                String cat = wardrobeService.refineCategory(
+                        n.path("category").asText("top"), rawSubCat, name, String.join(" ", tags));
+                String subCat = inferSubCategoryLabel(cat, name, rawSubCat);
+                String color = n.path("color").asText("燕麦");
+                String hex = n.path("colorHex").asText(resolveColorHex(color));
                 int px = n.path("posX").asInt(defaultCoords[idx % defaultCoords.length][0]);
                 int py = n.path("posY").asInt(defaultCoords[idx % defaultCoords.length][1]);
+                String defaultSlot = ("accessory".equals(cat) && subCat != null && subCat.contains("丝袜"))
+                        ? "袜饰" : categoryToLabel(cat);
+                String rawSlot = n.path("slotLabel").asText(defaultSlot);
+                if ("accessory".equals(cat) && ("下装".equals(rawSlot) || "上衣".equals(rawSlot))) {
+                    rawSlot = defaultSlot;
+                }
                 pieces.add(new RawDetectedPiece(
-                        n.path("slotLabel").asText(categoryToLabel(cat)),
-                        name, cat, color, hex,
+                        rawSlot,
+                        name, cat, subCat, color, hex,
                         wardrobeService.inferSvgType(cat, name),
                         tags, n.path("keywords").asText(name + " " + color), px, py,
                         normalizeBoundingBox(n.path("bbox"))
@@ -938,6 +1012,7 @@ public class VisionRecognitionService {
                     .slotLabel(p.slotLabel)
                     .name(p.name)
                     .category(p.category)
+                    .subCategory(p.subCategory)
                     .color(p.color)
                     .colorHex(p.colorHex)
                     .svgType(p.svgType)
@@ -968,7 +1043,8 @@ public class VisionRecognitionService {
                     : text.contains("夹克") ? "利落短款修身夹克"
                     : "极简微廓形西装外套";
             String color = text.contains("黑") ? "炭黑" : (text.contains("灰") ? "花灰" : "燕麦");
-            out.add(new RawDetectedPiece("外套", name, "outerwear", color, resolveColorHex(color),
+            out.add(new RawDetectedPiece("外套", name, "outerwear", inferSubCategoryLabel("outerwear", name, null),
+                    color, resolveColorHex(color),
                     wardrobeService.inferSvgType("outerwear", name),
                     List.of("氛围感", "日常百搭"), color + " " + name, 26, 26, null));
         }
@@ -978,7 +1054,8 @@ public class VisionRecognitionService {
                     : text.contains("包臀") ? "纯欲修身显瘦包臀短裙"
                     : "温柔氛围感收腰连衣裙";
             String color = text.contains("粉") ? "柔粉" : (text.contains("黑") ? "炭黑" : "米白");
-            out.add(new RawDetectedPiece("连衣裙", name, "dress", color, resolveColorHex(color),
+            out.add(new RawDetectedPiece("连衣裙", name, "dress", inferSubCategoryLabel("dress", name, null),
+                    color, resolveColorHex(color),
                     "pleated_skirt", List.of("纯欲约会", "温柔显瘦"), color + " " + name, 50, 44, null));
         } else {
             String topName = text.contains("一字肩") ? "法式露锁骨一字肩针织上衣"
@@ -986,7 +1063,8 @@ public class VisionRecognitionService {
                     : text.contains("衬衫") ? "垂感光泽缎面衬衫"
                     : "修身显瘦针织打底衫";
             String topColor = text.contains("红") ? "酒红" : (text.contains("黑") ? "炭黑" : "米白");
-            out.add(new RawDetectedPiece("上衣", topName, "top", topColor, resolveColorHex(topColor),
+            out.add(new RawDetectedPiece("上衣", topName, "top", inferSubCategoryLabel("top", topName, null),
+                    topColor, resolveColorHex(topColor),
                     "cardigan", List.of("显瘦修身", "氛围感"), topColor + " " + topName, 52, 28, null));
 
             if (text.contains("百褶") || text.contains("短裙") || text.contains("半身裙") || text.contains("jk") || text.contains("裙")) {
@@ -994,14 +1072,16 @@ public class VisionRecognitionService {
                         : text.contains("开叉") ? "暗纹蕾丝高开叉半身裙"
                         : "高腰A字显瘦短裙";
                 String skColor = text.contains("格纹") ? "燕麦" : "炭黑";
-                out.add(new RawDetectedPiece("下装", skName, "bottom", skColor, resolveColorHex(skColor),
+                out.add(new RawDetectedPiece("下装", skName, "bottom", inferSubCategoryLabel("bottom", skName, null),
+                        skColor, resolveColorHex(skColor),
                         "pleated_skirt", List.of("甜酷百褶", "显腿长"), skColor + " " + skName, 50, 56, null));
             } else if (text.contains("牛仔") || text.contains("阔腿") || text.contains("微喇") || text.contains("裤")) {
                 String ptName = text.contains("微喇") ? "高腰显腿直微喇长裤"
                         : text.contains("阔腿") ? "高腰垂感直筒阔腿裤"
                         : "高腰显瘦直筒牛仔裤";
                 String ptColor = text.contains("黑") ? "炭黑" : "牛仔蓝";
-                out.add(new RawDetectedPiece("下装", ptName, "bottom", ptColor, resolveColorHex(ptColor),
+                out.add(new RawDetectedPiece("下装", ptName, "bottom", inferSubCategoryLabel("bottom", ptName, null),
+                        ptColor, resolveColorHex(ptColor),
                         text.contains("牛仔") ? "jeans" : "trousers",
                         List.of("显腿长", "日常通勤"), ptColor + " " + ptName, 50, 58, null));
             }
@@ -1011,8 +1091,9 @@ public class VisionRecognitionService {
             String sockName = text.contains("过膝") ? "防滑蕾丝边显瘦过膝袜"
                     : text.contains("渔网") ? "细腻小格网纹透肤丝袜"
                     : "超薄透肤哑光防勾黑丝袜";
-            out.add(new RawDetectedPiece("袜饰", sockName, "accessory", "炭黑", "#1C1C1E",
-                    "tote_bag", List.of("过膝袜显腿长", "黑丝穿搭"), "黑色 显瘦 " + sockName, 44, 72, null));
+            String sockColor = text.contains("薄荷") ? "薄荷绿" : (text.contains("白") ? "纯白" : "炭黑");
+            out.add(new RawDetectedPiece("袜饰", sockName, "accessory", "丝袜/过膝袜", sockColor, resolveColorHex(sockColor),
+                    "tote_bag", List.of("过膝袜显腿长", "黑丝穿搭"), sockColor + " 显瘦 " + sockName, 44, 72, null));
         }
 
         if (text.contains("高跟") || text.contains("细跟") || text.contains("猫跟") || text.contains("长靴") || text.contains("乐福") || text.contains("靴")) {
@@ -1021,44 +1102,205 @@ public class VisionRecognitionService {
                     : text.contains("猫跟") ? "法式珍珠绊带低猫跟高跟鞋"
                     : "漆皮尖头露跟细高跟鞋";
             String shoeColor = text.contains("酒红") ? "酒红" : (text.contains("白") ? "米白" : "炭黑");
-            out.add(new RawDetectedPiece("鞋履", shoeName, "shoes", shoeColor, resolveColorHex(shoeColor),
+            out.add(new RawDetectedPiece("鞋履", shoeName, "shoes", inferSubCategoryLabel("shoes", shoeName, null),
+                    shoeColor, resolveColorHex(shoeColor),
                     "loafers", List.of("显腿长", "约会穿搭"), shoeColor + " " + shoeName, 62, 84, null));
         } else if (out.size() < 3) {
-            out.add(new RawDetectedPiece("鞋履", "极简尖头细跟高跟鞋", "shoes", "炭黑", "#1C1C1E",
+            out.add(new RawDetectedPiece("鞋履", "极简尖头细跟高跟鞋", "shoes", "高跟鞋", "炭黑", "#1C1C1E",
                     "loafers", List.of("百搭显高"), "黑色 尖头 高跟鞋", 62, 84, null));
         }
 
         if (text.contains("包") || text.contains("腋下") || text.contains("托特")) {
             String bagName = text.contains("托特") ? "通勤大容量荔枝纹托特包" : "极简法式小众腋下肩背包";
-            out.add(new RawDetectedPiece("包袋", bagName, "bag", "炭黑", "#262628",
+            out.add(new RawDetectedPiece("包袋", bagName, "bag", inferSubCategoryLabel("bag", bagName, null),
+                    "炭黑", "#262628",
                     "crossbody_bag", List.of("氛围感配件"), bagName, 76, 62, null));
         }
 
         return out.size() > 5 ? out.subList(0, 5) : out;
     }
 
+    public static String resolveItemSubType(String category, String name, String subCategory) {
+        String cat = Objects.toString(category, "").trim().toLowerCase(Locale.ROOT);
+        String hay = (Objects.toString(name, "") + " " + Objects.toString(subCategory, "")).toLowerCase(Locale.ROOT);
+        if ("accessory".equals(cat)) {
+            if (containsAny(hay, "丝袜", "黑丝", "白丝", "过膝袜", "长筒袜", "连裤袜", "打底袜", "渔网", "吊带袜", "堆堆袜", "中筒袜", "袜")) {
+                return "hosiery";
+            }
+            if (containsAny(hay, "耳环", "耳钉", "耳饰", "耳夹", "耳坠")) {
+                return "earring";
+            }
+            if (containsAny(hay, "发夹", "发卡", "发饰", "发箍", "发圈", "发带", "头饰", "抓夹", "鲨鱼夹", "蝴蝶结发")) {
+                return "hair";
+            }
+            if (containsAny(hay, "项链", "颈链", "锁骨链", "吊坠", "choker")) {
+                return "necklace";
+            }
+            if (containsAny(hay, "手链", "手镯", "手串", "腕表", "手表")) {
+                return "bracelet";
+            }
+            if (containsAny(hay, "戒指", "指环")) {
+                return "ring";
+            }
+            if (containsAny(hay, "帽")) {
+                return "hat";
+            }
+            if (containsAny(hay, "围巾", "丝巾", "披肩")) {
+                return "scarf";
+            }
+            if (containsAny(hay, "墨镜", "太阳镜", "眼镜")) {
+                return "eyewear";
+            }
+            if (containsAny(hay, "腰带", "皮带")) {
+                return "belt";
+            }
+            if (containsAny(hay, "胸针", "别针", "挂饰")) {
+                return "brooch";
+            }
+            return null;
+        }
+        if ("bottom".equals(cat)) {
+            if (hay.contains("裙")) return "skirt";
+            if (containsAny(hay, "短裤", "热裤", "五分裤")) return "shorts";
+            if (hay.contains("裤")) return "pants";
+            return null;
+        }
+        if ("shoes".equals(cat)) {
+            if (containsAny(hay, "高跟", "细跟", "猫跟", "粗跟高跟")) return "heels";
+            if (hay.contains("靴")) return "boots";
+            if (containsAny(hay, "运动", "德训", "板鞋", "帆布", "老爹鞋", "球鞋")) return "sneakers";
+            if (containsAny(hay, "凉鞋", "拖鞋")) return "sandals";
+            if (containsAny(hay, "乐福", "玛丽珍", "单鞋", "平底", "芭蕾")) return "flats";
+            return null;
+        }
+        return null;
+    }
+
+    public static String inferSubCategoryLabel(String category, String name, String rawSubCategory) {
+        if (rawSubCategory != null && !rawSubCategory.isBlank()) {
+            return rawSubCategory.trim();
+        }
+        String cat = Objects.toString(category, "").trim().toLowerCase(Locale.ROOT);
+        String subType = resolveItemSubType(cat, name, null);
+        if ("accessory".equals(cat)) {
+            if (subType == null) return "其他配饰";
+            return switch (subType) {
+                case "hosiery" -> "丝袜/过膝袜";
+                case "earring" -> "耳环/耳饰";
+                case "hair" -> "发饰/发夹";
+                case "necklace" -> "项链/颈饰";
+                case "bracelet" -> "手链/手镯";
+                case "ring" -> "戒指";
+                case "hat" -> "帽子";
+                case "scarf" -> "围巾/丝巾";
+                case "eyewear" -> "眼镜/墨镜";
+                case "belt" -> "腰带";
+                case "brooch" -> "胸针/挂饰";
+                default -> "其他配饰";
+            };
+        }
+        if ("bottom".equals(cat)) {
+            if ("skirt".equals(subType)) return "半身裙";
+            if ("shorts".equals(subType)) return "短裤";
+            if ("pants".equals(subType)) return "长裤";
+        }
+        if ("shoes".equals(cat) && subType != null) {
+            return switch (subType) {
+                case "heels" -> "高跟鞋";
+                case "boots" -> "靴子";
+                case "sneakers" -> "运动/德训鞋";
+                case "sandals" -> "凉鞋";
+                case "flats" -> "乐福/单鞋";
+                default -> null;
+            };
+        }
+        return null;
+    }
+
+    public static int colorSimilarityBonus(String colorA, String colorB) {
+        String a = Objects.toString(colorA, "").trim();
+        String b = Objects.toString(colorB, "").trim();
+        if (a.isEmpty() || b.isEmpty()) return 0;
+        if (a.equalsIgnoreCase(b) || a.contains(b) || b.contains(a)) {
+            return 14;
+        }
+        String famA = colorFamily(a);
+        String famB = colorFamily(b);
+        if (famA != null && famA.equals(famB)) {
+            return 9;
+        }
+        if (famA != null && famB != null && !famA.equals(famB) && isVividOrDistinctColor(famA) && isVividOrDistinctColor(famB)) {
+            return -10;
+        }
+        return 0;
+    }
+
+    private static String colorFamily(String color) {
+        String c = color.toLowerCase(Locale.ROOT);
+        if (containsAny(c, "黑", "炭黑", "墨黑")) return "black";
+        if (containsAny(c, "白", "米白", "纯白", "奶白", "象牙")) return "white";
+        if (containsAny(c, "灰", "银")) return "gray";
+        if (containsAny(c, "薄荷", "绿", "青", "牛油果", "橄榄", "军绿")) return "green";
+        if (containsAny(c, "蓝", "牛仔", "藏蓝", "雾霾蓝", "天蓝", "湖蓝")) return "blue";
+        if (containsAny(c, "粉", "藕粉", "玫", "桃")) return "pink";
+        if (containsAny(c, "红", "酒红", "砖红", "枣红", "橘", "橙")) return "red";
+        if (containsAny(c, "黄", "鹅黄", "奶黄", "金")) return "yellow";
+        if (containsAny(c, "紫", "香芋", "薰衣草")) return "purple";
+        if (containsAny(c, "棕", "咖", "焦糖", "卡其", "燕麦", "驼", "大地", "杏")) return "brown";
+        return null;
+    }
+
+    private static boolean isVividOrDistinctColor(String family) {
+        return "green".equals(family) || "blue".equals(family) || "pink".equals(family)
+                || "red".equals(family) || "purple".equals(family) || "yellow".equals(family)
+                || "black".equals(family);
+    }
+
+    private static boolean containsAny(String hay, String... needles) {
+        for (String n : needles) {
+            if (hay.contains(n)) return true;
+        }
+        return false;
+    }
+
     private MatchResult findBestWardrobeMatch(List<WardrobeItem> wardrobe, RawDetectedPiece piece) {
         WardrobeItem bestItem = null;
         int bestScore = 0;
+        String pieceSubType = resolveItemSubType(piece.category, piece.name, piece.subCategory);
+
         for (WardrobeItem item : wardrobe) {
             if (!piece.category.equalsIgnoreCase(item.getCategory())) continue;
+            String itemSubType = resolveItemSubType(item.getCategory(), item.getName(), item.getSubCategory());
+            if (pieceSubType != null && itemSubType != null && !pieceSubType.equals(itemSubType)) {
+                continue;
+            }
+
             int score = 60;
-            String itemSvg = item.getSvgType() != null ? item.getSvgType() : wardrobeService.inferSvgType(item.getCategory(), item.getName());
-            if (piece.svgType.equalsIgnoreCase(itemSvg)) {
-                score += 24;
+            if ("accessory".equalsIgnoreCase(piece.category)) {
+                if (pieceSubType != null && pieceSubType.equals(itemSubType)) {
+                    score += 24;
+                } else if (hasSharedKeyword(piece.name, item.getName())) {
+                    score += 18;
+                }
+            } else {
+                String itemSvg = item.getSvgType() != null ? item.getSvgType() : wardrobeService.inferSvgType(item.getCategory(), item.getName());
+                if (piece.svgType.equalsIgnoreCase(itemSvg)) {
+                    score += 24;
+                } else if (pieceSubType != null && pieceSubType.equals(itemSubType)) {
+                    score += 18;
+                }
             }
-            if (piece.color != null && item.getColor() != null &&
-                    (piece.color.contains(item.getColor()) || item.getColor().contains(piece.color))) {
-                score += 12;
-            }
+
+            score += colorSimilarityBonus(piece.color, item.getColor());
+
             List<String> itemTags = jsonUtils.toStringList(item.getStyleTags());
             for (String t : piece.styleTags) {
                 if (itemTags.contains(t)) {
                     score += 3;
                 }
             }
-            score = Math.min(98, score);
-            // Require strong match (>= 82) so missing outerwear like trench/suede jacket triggers commerce dupes
+            score = Math.max(0, Math.min(98, score));
+            // Require strong match (>= 82) so missing outerwear/signature items trigger commerce dupes
             if (score >= 82 && score > bestScore) {
                 bestScore = score;
                 bestItem = item;
@@ -1067,27 +1309,38 @@ public class VisionRecognitionService {
         return bestItem != null ? new MatchResult(bestItem, bestScore) : null;
     }
 
+    private static boolean hasSharedKeyword(String a, String b) {
+        if (a == null || b == null) return false;
+        String ca = a.replaceAll("\\s+", "");
+        String cb = b.replaceAll("\\s+", "");
+        for (int i = 0; i <= ca.length() - 2; i++) {
+            String sub = ca.substring(i, i + 2);
+            if (cb.contains(sub)) return true;
+        }
+        return false;
+    }
+
     private List<RawDetectedPiece> buildPresetPieces(String presetId) {
         if ("insp-2".equals(presetId)) {
             return List.of(
-                    new RawDetectedPiece("外套", "复古美拉德翻毛麂皮夹克", "outerwear", "焦糖棕", "#8A5230", "suede_jacket",
+                    new RawDetectedPiece("外套", "复古美拉德翻毛麂皮夹克", "outerwear", "夹克", "焦糖棕", "#8A5230", "suede_jacket",
                             List.of("美拉德复古", "工装休闲"), "美拉德 麂皮 夹克 外套", 26, 26, null),
-                    new RawDetectedPiece("上衣", "法式藏蓝条纹海魂衫", "top", "牛仔蓝", "#3B5372", "striped_shirt",
+                    new RawDetectedPiece("上衣", "法式藏蓝条纹海魂衫", "top", "T恤/长袖", "牛仔蓝", "#3B5372", "striped_shirt",
                             List.of("法式松弛", "Clean Fit"), "条纹 海魂衫 打底", 74, 24, null),
-                    new RawDetectedPiece("下装", "黑色高腰垂感阔腿裤", "bottom", "炭黑", "#262628", "trousers",
+                    new RawDetectedPiece("下装", "黑色高腰垂感阔腿裤", "bottom", "阔腿裤", "炭黑", "#262628", "trousers",
                             List.of("极简通勤", "干练面试"), "黑色 垂感 阔腿裤", 30, 68, null),
-                    new RawDetectedPiece("鞋履", "米灰复古德训鞋", "shoes", "燕麦", "#DFD3C3", "sneakers",
+                    new RawDetectedPiece("鞋履", "米灰复古德训鞋", "shoes", "运动/德训鞋", "燕麦", "#DFD3C3", "sneakers",
                             List.of("Clean Fit", "日常休闲"), "米灰 复古 德训鞋", 75, 74, null)
             );
         }
         return List.of(
-                new RawDetectedPiece("外套", "米色双排扣短款风衣", "outerwear", "燕麦", "#DFD3C3", "trench",
+                new RawDetectedPiece("外套", "米色双排扣短款风衣", "outerwear", "风衣", "燕麦", "#DFD3C3", "trench",
                         List.of("极简通勤", "英伦风"), "米色 双排扣 短款 风衣", 26, 26, null),
-                new RawDetectedPiece("上衣", "纯白宽松圆领内搭T", "top", "纯白", "#FFFFFF", "tshirt",
+                new RawDetectedPiece("上衣", "纯白宽松圆领内搭T", "top", "T恤", "纯白", "#FFFFFF", "tshirt",
                         List.of("Clean Fit", "百搭"), "白色 基础 T恤", 74, 24, null),
-                new RawDetectedPiece("下装", "高腰深蓝直筒牛仔裤", "bottom", "牛仔蓝", "#3B5372", "jeans",
+                new RawDetectedPiece("下装", "高腰深蓝直筒牛仔裤", "bottom", "牛仔裤", "牛仔蓝", "#3B5372", "jeans",
                         List.of("Clean Fit", "日常休闲"), "深蓝 直筒 牛仔裤", 30, 68, null),
-                new RawDetectedPiece("鞋履", "复古焦糖棕乐福鞋", "shoes", "焦糖棕", "#8A5230", "loafers",
+                new RawDetectedPiece("鞋履", "复古焦糖棕乐福鞋", "shoes", "乐福/单鞋", "焦糖棕", "#8A5230", "loafers",
                         List.of("极简通勤", "美拉德复古"), "焦糖棕 皮质 乐福鞋", 75, 74, null)
         );
     }
@@ -1099,6 +1352,17 @@ public class VisionRecognitionService {
         if (color.contains("燕麦")) return "#DFD3C3";
         if (color.contains("卡其")) return "#C7B299";
         if (color.contains("棕") || color.contains("咖")) return "#8A5230";
+        if (color.contains("薄荷")) return "#7FD8BE";
+        if (color.contains("浅绿") || color.contains("牛油果")) return "#9BC49B";
+        if (color.contains("绿")) return "#6E7F52";
+        if (color.contains("粉")) return "#F4C2CE";
+        if (color.contains("酒红")) return "#5E182E";
+        if (color.contains("红")) return "#B83B3B";
+        if (color.contains("紫")) return "#C8B8E0";
+        if (color.contains("黄")) return "#F2DF9B";
+        if (color.contains("银")) return "#D4D7DC";
+        if (color.contains("金")) return "#D8B56C";
+        if (color.contains("灰")) return "#8E9299";
         if (color.contains("牛仔") || color.contains("藏蓝") || color.contains("深蓝")) return "#3B5372";
         if (color.contains("雾霾蓝") || color.contains("浅蓝") || color.contains("蓝")) return "#6F869C";
         if (color.contains("黑")) return "#262628";
@@ -1150,7 +1414,8 @@ public class VisionRecognitionService {
         };
     }
 
-    private record RawDetectedPiece(String slotLabel, String name, String category, String color, String colorHex,
+    private record RawDetectedPiece(String slotLabel, String name, String category, String subCategory,
+                                    String color, String colorHex,
                                     String svgType, List<String> styleTags, String keywords, int posX, int posY,
                                     VisionDto.BoundingBox bbox) {}
 
