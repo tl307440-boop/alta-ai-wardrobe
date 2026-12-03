@@ -134,15 +134,26 @@ const GENERATION_MODES = [
   { id: 'chat_stream', label: '流式对话出图（SSE）' },
 ] as const;
 
-const activeJobForPlan = computed<TryOnJob | null>(() => {
-  return (
-    lookbookStore.activeTryOnJobs.find((j) => j.planId === props.plan.id) ||
-    lookbookStore.activeTryOnJobs[0] ||
-    null
-  );
-});
+const activeJobForPlan = computed<TryOnJob | null>(
+  () => lookbookStore.activeTryOnJobs.find((j) => j.planId === props.plan.id) || null
+);
+
+const otherActiveJobs = computed<TryOnJob[]>(() =>
+  lookbookStore.activeTryOnJobs.filter((j) => j.planId !== props.plan.id)
+);
 
 const isGenerating = computed(() => submitting.value || !!activeJobForPlan.value);
+
+function jumpToConcurrentPlan(planId: number) {
+  void router.push({ path: '/lookbook', query: { mode: 'tryon', planId: String(planId) } });
+}
+
+function getJobElapsedSeconds(job: TryOnJob | null): number {
+  if (!job?.createdAt) return 0;
+  const started = new Date(job.createdAt).getTime();
+  if (Number.isNaN(started)) return 0;
+  return Math.max(1, Math.floor((nowTick.value - started) / 1000));
+}
 
 const elapsedSeconds = computed(() => {
   const job = activeJobForPlan.value;
@@ -455,11 +466,18 @@ const displayPieces = computed<VisualPieceFeature[]>(() => {
   });
 });
 
+function getPieceKey(piece: VisualPieceFeature): string {
+  return piece.itemId ? `${piece.slotKey}#${piece.itemId}` : piece.slotKey;
+}
+
 const activePiece = computed(
-  () => displayPieces.value.find((p) => p.slotKey === activePieceSlotKey.value) || null
+  () =>
+    displayPieces.value.find(
+      (p) => getPieceKey(p) === activePieceSlotKey.value || p.slotKey === activePieceSlotKey.value
+    ) || null
 );
 
-const LEGWEAR_RE = /(丝袜|黑丝|白丝|渔网|过膝袜|吊带袜|连裤袜|打底袜|打底裤袜|长筒袜|大腿袜|堆堆袜|中筒袜|小腿袜|袜套|长袜|短袜|袜子|stocking|tights|pantyhose|garter|socks)/i;
+const LEGWEAR_RE = /(丝袜|连裤袜|打底袜|打底裤袜|过膝袜|吊带袜|渔网袜|渔网丝袜|长筒袜|大腿袜|堆堆袜|中筒袜|小腿袜|袜套|长袜|短袜|袜子|黑丝(?!绒)|白丝(?!绒)|肉丝(?!绒)|stocking|tights|pantyhose|garter|socks)/i;
 const OMISSION_CLAUSE_RE = /(缺失|未见|未呈现|未穿|没穿|漏画|遗漏|缺少|未佩戴|未背|未提|未携带|光腿|裸腿|腿部裸露|腿部落裸|未出现)/;
 
 function isPieceFlaggedMissingInLegacyQc(piece: VisualPieceFeature): boolean {
@@ -467,9 +485,10 @@ function isPieceFlaggedMissingInLegacyQc(piece: VisualPieceFeature): boolean {
   if (!report?.qualityCheckExecuted) return false;
   const sources = [...(report.qualityIssues || []), report.qualitySummary || ''].filter(Boolean);
   if (!sources.length) return false;
-  const pieceText = `${piece.name || ''} ${piece.slotLabel || ''}`.toLowerCase();
-  const isLegwear = LEGWEAR_RE.test(pieceText);
   const slotKey = (piece.slotKey || '').toLowerCase();
+  const nonClothing = ['top', 'outerwear', 'dress', 'shoes', 'bag'].includes(slotKey);
+  const pieceText = `${piece.name || ''} ${piece.slotLabel || ''}`.toLowerCase();
+  const isLegwear = !nonClothing && LEGWEAR_RE.test(pieceText);
   for (const src of sources) {
     for (const rawClause of src.split(/[,，。；;]+/)) {
       const clause = rawClause.trim();
@@ -480,10 +499,10 @@ function isPieceFlaggedMissingInLegacyQc(piece: VisualPieceFeature): boolean {
       if (slotKey === 'bag' && /(包袋|手提包|单肩包|斜挎包|腋下包|托特包|背包|爱心包|马鞍包|水桶包|链条包|拎包|小包|包包|未背|未提)/.test(clause)) {
         return true;
       }
-      if (piece.slotLabel && clause.includes(piece.slotLabel)) {
+      if (piece.name && clause.toLowerCase().includes(piece.name.toLowerCase())) {
         return true;
       }
-      if (piece.name && clause.toLowerCase().includes(piece.name.toLowerCase())) {
+      if (slotKey !== 'accessory' && piece.slotLabel && clause.includes(piece.slotLabel)) {
         return true;
       }
     }
@@ -493,7 +512,13 @@ function isPieceFlaggedMissingInLegacyQc(piece: VisualPieceFeature): boolean {
 
 function resolvePieceBadge(piece: VisualPieceFeature): { label: string; cls: string; note: string } | null {
   const missingSlots = selectedJob.value?.visualReport?.qualityMissingSlots || [];
-  if (piece.vtonStatus === 'missing' || missingSlots.includes(piece.slotKey) || (!piece.vtonStatus && isPieceFlaggedMissingInLegacyQc(piece))) {
+  const pKey = getPieceKey(piece);
+  if (
+    piece.vtonStatus === 'missing' ||
+    missingSlots.includes(pKey) ||
+    missingSlots.includes(piece.slotKey) ||
+    (!piece.vtonStatus && isPieceFlaggedMissingInLegacyQc(piece))
+  ) {
     return {
       label: '未呈现',
       cls: 'bg-amber-50 text-amber-800 border border-amber-200',
@@ -525,7 +550,9 @@ function resolvePieceBadge(piece: VisualPieceFeature): { label: string; cls: str
 }
 
 const bodyZonePosition = computed(() => {
-  switch (activePieceSlotKey.value) {
+  const piece = activePiece.value;
+  if (!piece) return null;
+  switch (piece.slotKey) {
     case 'outerwear':
     case 'top':
       return { top: '28%', left: '50%', label: '上身区域' };
@@ -537,8 +564,15 @@ const bodyZonePosition = computed(() => {
       return { top: '87%', left: '50%', label: '足部鞋履' };
     case 'bag':
       return { top: '46%', left: '68%', label: '包袋配搭' };
-    case 'accessory':
-      return { top: '68%', left: '56%', label: '配饰细节' };
+    case 'accessory': {
+      const txt = `${piece.name || ''} ${piece.zhSummary || ''}`;
+      if (/(发饰|发夹|兔耳|发箍|头饰|帽)/.test(txt)) return { top: '12%', left: '50%', label: '头部配饰' };
+      if (/(耳环|耳饰|耳钉|耳夹)/.test(txt)) return { top: '18%', left: '53%', label: '耳饰细节' };
+      if (/(领结|领带|项链|choker|围巾|丝巾)/.test(txt)) return { top: '23%', left: '50%', label: '颈肩配饰' };
+      if (/(袖口|袖饰|手链|手镯|腕表|手套)/.test(txt)) return { top: '45%', left: '36%', label: '腕部配饰' };
+      if (LEGWEAR_RE.test(txt)) return { top: '68%', left: '50%', label: '腿部袜饰' };
+      return { top: '54%', left: '54%', label: '配饰细节' };
+    }
     default:
       return null;
   }
@@ -911,6 +945,29 @@ function downloadPreview() {
         </div>
       </div>
 
+      <!-- Concurrent Cross-Plan Background Tasks Pill Bar (Non-Blocking) -->
+      <div
+        v-if="otherActiveJobs.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-[#FAFAFA] border border-black/[0.06] text-[11px]"
+      >
+        <div class="flex items-center gap-1.5 text-[#333333]">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+          <span>后台另有 <b class="font-mono text-black">{{ otherActiveJobs.length }}</b> 套搭配正在并发试穿，可继续为当前这套提交生成：</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-for="bg in otherActiveJobs"
+            :key="'bg-' + bg.id"
+            type="button"
+            @click="jumpToConcurrentPlan(bg.planId)"
+            class="px-2.5 py-0.5 rounded-full bg-white hover:bg-black hover:text-white border border-black/15 text-[10.5px] font-medium text-black transition inline-flex items-center gap-1"
+          >
+            <span class="truncate max-w-[110px]">{{ bg.planThemeTitle || `方案 #${bg.planId}` }}</span>
+            <span class="font-mono opacity-75">{{ getJobElapsedSeconds(bg) }}s</span>
+          </button>
+        </div>
+      </div>
+
       <!-- Optional Custom Direction + Generate CTA -->
       <div class="flex flex-col sm:flex-row gap-2">
         <input
@@ -1176,11 +1233,11 @@ function downloadPreview() {
             <div v-if="displayPieces.length > 0" class="space-y-1.5 pt-1 border-t border-black/[0.06]">
               <div
                 v-for="piece in displayPieces"
-                :key="'rpt-' + piece.slotKey"
-                @click="togglePieceHighlight(piece.slotKey)"
+                :key="'rpt-' + getPieceKey(piece)"
+                @click="togglePieceHighlight(getPieceKey(piece))"
                 class="flex items-start gap-2 px-2.5 py-1.5 rounded-xl cursor-pointer transition"
                 :class="
-                  activePieceSlotKey === piece.slotKey
+                  activePieceSlotKey === getPieceKey(piece)
                     ? 'bg-white border border-black/25 shadow-2xs'
                     : 'hover:bg-white/80'
                 "
@@ -1288,7 +1345,7 @@ function downloadPreview() {
               class="flex flex-col items-center gap-1.5 px-2 text-center"
             >
               <span class="w-4 h-4 rounded-full border-2 border-black border-t-transparent animate-spin" />
-              <span class="text-[10px] font-medium text-black">生成中</span>
+              <span class="text-[10px] font-medium text-black">生成中 {{ getJobElapsedSeconds(job) }}s</span>
             </div>
             <div v-else class="px-2 text-center text-[10px] text-[#666666]">
               生成失败

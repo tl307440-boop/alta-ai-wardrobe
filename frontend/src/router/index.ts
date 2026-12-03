@@ -70,6 +70,37 @@ const router = createRouter({
   ],
 });
 
+const CHUNK_RELOAD_AT_KEY = 'alta_chunk_reload_at';
+
+/**
+ * Recovers seamlessly when a user keeps an older tab open across deployments
+ * and navigates to a lazy route whose hashed Vite chunk has been replaced.
+ */
+export function recoverFromStaleChunk(targetPath?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const last = Number(sessionStorage.getItem(CHUNK_RELOAD_AT_KEY) || '0');
+    if (last > 0 && Date.now() - last < 15_000) {
+      return;
+    }
+    sessionStorage.setItem(CHUNK_RELOAD_AT_KEY, String(Date.now()));
+  } catch {
+    // Ignore storage restriction
+  }
+  if (targetPath && targetPath !== window.location.pathname + window.location.search) {
+    window.location.assign(targetPath);
+  } else {
+    window.location.reload();
+  }
+}
+
+router.onError((err, to) => {
+  const msg = String((err as any)?.message || err || '');
+  if (/Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Unable to preload CSS/i.test(msg)) {
+    recoverFromStaleChunk(to?.fullPath);
+  }
+});
+
 router.beforeEach((to) => {
   const token = localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY);
   if (!to.meta.public && !token) {

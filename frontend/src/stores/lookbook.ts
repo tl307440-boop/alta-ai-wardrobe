@@ -17,6 +17,7 @@ import { useToastStore } from './toast';
 
 const LAST_PLAN_ID_KEY = 'alta_last_lookbook_plan_id';
 const ACTIVE_TRYON_JOB_KEY = 'alta_active_tryon_job_id';
+const ACTIVE_TRYON_JOB_IDS_KEY = 'alta_active_tryon_job_ids';
 const OOTD_DRAFT_KEY = 'alta_ootd_checkin_draft_v1';
 const RESTYLE_ORIGIN_KEY = 'alta_lookbook_restyle_origin';
 
@@ -54,6 +55,8 @@ export const useLookbookStore = defineStore('lookbook', () => {
   const loading = ref(false);
 
   const triggerMode = ref<'weather' | 'nl' | 'anchor'>('weather');
+  const weatherMood = ref<string>('');
+  const recentDrawnItemIds = ref<number[]>([]);
   const reviveIdle = ref<boolean>(false);
   const budget = ref<number>(300);
   const nlQuery = ref<string>('');
@@ -222,10 +225,12 @@ export const useLookbookStore = defineStore('lookbook', () => {
 
   function syncActiveJobStorage() {
     try {
-      const firstActive = activeTryOnJobs.value[0];
-      if (firstActive) {
-        localStorage.setItem(ACTIVE_TRYON_JOB_KEY, String(firstActive.id));
+      const ids = activeTryOnJobs.value.map((j) => j.id);
+      if (ids.length > 0) {
+        localStorage.setItem(ACTIVE_TRYON_JOB_IDS_KEY, JSON.stringify(ids));
+        localStorage.setItem(ACTIVE_TRYON_JOB_KEY, String(ids[0]));
       } else {
+        localStorage.removeItem(ACTIVE_TRYON_JOB_IDS_KEY);
         localStorage.removeItem(ACTIVE_TRYON_JOB_KEY);
       }
     } catch {
@@ -288,17 +293,29 @@ export const useLookbookStore = defineStore('lookbook', () => {
         upsertJob(latest);
 
         if (latest.status === 'SUCCEEDED') {
-          if (currentPlan.value && currentPlan.value.id === latest.planId && latest.previewImageUrl) {
-            currentPlan.value = { ...currentPlan.value, tryOnImageUrl: latest.previewImageUrl };
+          if (currentPlan.value && currentPlan.value.id === latest.planId) {
+            if (latest.previewImageUrl) {
+              currentPlan.value = { ...currentPlan.value, tryOnImageUrl: latest.previewImageUrl };
+            }
+            selectedTryOnJobId.value = latest.id;
+            toast.show(
+              latest.usedRealImageModel
+                ? 'AI 上身杂志预览图已生成并自动存档'
+                : '上身示意预览图已生成并自动存档（刷新不丢失）'
+            );
+          } else {
+            const label = latest.planThemeTitle ? `「${latest.planThemeTitle}」` : `搭配 #${latest.planId}`;
+            toast.show(`${label} AI 试穿已生成完成`, '去查看', async () => {
+              await restorePlanById(latest.planId);
+              selectedTryOnJobId.value = latest.id;
+            });
           }
-          selectedTryOnJobId.value = latest.id;
-          toast.show(
-            latest.usedRealImageModel
-              ? 'AI 上身杂志预览图已生成并自动存档'
-              : '上身示意预览图已生成并自动存档（刷新不丢失）'
-          );
         } else if (latest.status === 'FAILED') {
-          toast.show(latest.errorMessage || latest.notice || 'AI 上身预览生成失败');
+          const prefix =
+            currentPlan.value?.id !== latest.planId && latest.planThemeTitle
+              ? `「${latest.planThemeTitle}」`
+              : '';
+          toast.show(`${prefix}${latest.errorMessage || latest.notice || 'AI 上身预览生成失败'}`);
         }
       } catch {
         // Keep polling gracefully on transient network hiccup
@@ -320,20 +337,33 @@ export const useLookbookStore = defineStore('lookbook', () => {
       const jobs = await outfitApi.listTryOnJobs(undefined, 20);
       tryOnJobs.value = jobs;
 
-      // Also check localStorage pointer in case a job was just submitted right before refresh
-      let storedJobId: number | null = null;
+      // Also check localStorage pointers in case concurrent jobs were submitted right before refresh
+      const storedJobIds = new Set<number>();
       try {
-        const raw = localStorage.getItem(ACTIVE_TRYON_JOB_KEY);
-        if (raw) storedJobId = Number(raw) || null;
+        const rawIds = localStorage.getItem(ACTIVE_TRYON_JOB_IDS_KEY);
+        if (rawIds) {
+          const parsed = JSON.parse(rawIds);
+          if (Array.isArray(parsed)) {
+            for (const id of parsed) {
+              if (typeof id === 'number' && id > 0) storedJobIds.add(id);
+            }
+          }
+        }
+        const rawSingle = localStorage.getItem(ACTIVE_TRYON_JOB_KEY);
+        if (rawSingle && Number(rawSingle) > 0) {
+          storedJobIds.add(Number(rawSingle));
+        }
       } catch {
-        storedJobId = null;
+        // Ignore storage errors
       }
-      if (storedJobId && !jobs.some((j) => j.id === storedJobId)) {
-        try {
-          const single = await outfitApi.getTryOnJob(storedJobId);
-          upsertJob(single);
-        } catch {
-          localStorage.removeItem(ACTIVE_TRYON_JOB_KEY);
+      for (const storedId of storedJobIds) {
+        if (!jobs.some((j) => j.id === storedId)) {
+          try {
+            const single = await outfitApi.getTryOnJob(storedId);
+            upsertJob(single);
+          } catch {
+            // Stale pointer
+          }
         }
       }
 
@@ -444,6 +474,19 @@ export const useLookbookStore = defineStore('lookbook', () => {
         resolvedAnchorId = undefined;
       }
 
+      const wardrobeCount = wardrobeStore.items.length;
+      let autoExcludes = overrides?.excludeItemIds;
+      if (
+        !autoExcludes &&
+        effectiveTriggerType === 'daily_weather' &&
+        !isRefine &&
+        wardrobeCount >= 8 &&
+        recentDrawnItemIds.value.length > 0
+      ) {
+        const cap = Math.max(1, Math.floor(wardrobeCount * 0.45));
+        autoExcludes = recentDrawnItemIds.value.slice(-cap);
+      }
+
       const payload = {
         triggerType: effectiveTriggerType,
         sceneTag: overrides?.sceneTag,
@@ -457,7 +500,7 @@ export const useLookbookStore = defineStore('lookbook', () => {
         weatherIcon: w.icon,
         weatherCity: w.city,
         reviveIdle: overrides?.reviveIdle ?? reviveIdle.value,
-        excludeItemIds: overrides?.excludeItemIds,
+        excludeItemIds: autoExcludes,
         sourcePostId: overrides?.sourcePostId,
         inspirationImageUrl: overrides?.inspirationImageUrl,
         referencePieces: overrides?.referencePieces,
@@ -486,6 +529,7 @@ export const useLookbookStore = defineStore('lookbook', () => {
       candidateQueue.value = batch.slice(1);
       candidatePoolMeta.value = { total: batch.length || 1, index: 1, contextKey };
       rememberPlan(firstPlan);
+      recordDrawnPlan(firstPlan);
       selectedTryOnJobId.value = null;
       await generatingStage.finish();
       return firstPlan;
@@ -495,6 +539,16 @@ export const useLookbookStore = defineStore('lookbook', () => {
     } finally {
       loading.value = false;
     }
+  }
+
+  function recordDrawnPlan(plan: OutfitPlanVo | null | undefined) {
+    if (!plan?.slots) return;
+    const heroIds = plan.slots
+      .filter((s) => !s.missing && s.item?.id > 0 && ['top', 'dress', 'bottom', 'outerwear'].includes(s.slotKey))
+      .map((s) => s.item.id);
+    if (heroIds.length === 0) return;
+    const merged = [...recentDrawnItemIds.value.filter((id) => !heroIds.includes(id)), ...heroIds];
+    recentDrawnItemIds.value = merged.slice(-10);
   }
 
   /**
@@ -513,6 +567,7 @@ export const useLookbookStore = defineStore('lookbook', () => {
           index: Math.min(candidatePoolMeta.value.total, (candidatePoolMeta.value.index || 1) + 1),
         };
         rememberPlan(nextPlan);
+        recordDrawnPlan(nextPlan);
         selectedTryOnJobId.value = null;
         return nextPlan;
       } finally {
@@ -524,6 +579,7 @@ export const useLookbookStore = defineStore('lookbook', () => {
       .map((s) => s.item.id);
     return generateRecommendation({
       triggerType: 'daily_weather',
+      sceneTag: weatherMood.value || undefined,
       anchorItemId: null,
       excludeItemIds: excludeIds.length > 0 ? excludeIds : undefined,
     });
@@ -853,6 +909,8 @@ export const useLookbookStore = defineStore('lookbook', () => {
     generatingStage,
     critiqueProgress,
     triggerMode,
+    weatherMood,
+    recentDrawnItemIds,
     reviveIdle,
     budget,
     nlQuery,

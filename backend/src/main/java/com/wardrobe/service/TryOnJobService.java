@@ -27,6 +27,7 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class TryOnJobService {
     private static final int STALE_JOB_MINUTES = 6;
+    public static final int MAX_CONCURRENT_JOBS_PER_USER = 4;
 
     private final TryOnJobMapper tryOnJobMapper;
     private final OutfitRecommendationService outfitRecommendationService;
@@ -80,6 +81,16 @@ public class TryOnJobService {
                         .last("LIMIT 1"));
         if (existingActive != null) {
             return toVo(existingActive);
+        }
+
+        // Cross-plan concurrency cap: allow up to 4 different outfits generating concurrently per user
+        long activeCount = tryOnJobMapper.selectCount(
+                new LambdaQueryWrapper<TryOnJob>()
+                        .eq(TryOnJob::getUserId, userId)
+                        .in(TryOnJob::getStatus, List.of("QUEUED", "PROCESSING")));
+        if (activeCount >= MAX_CONCURRENT_JOBS_PER_USER) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "当前已有 " + MAX_CONCURRENT_JOBS_PER_USER + " 套搭配正在后台并发试穿，请等待其中一套完成后再继续提交");
         }
 
         OutfitDto.TryOnRequest safeReq = req != null ? req : new OutfitDto.TryOnRequest();
