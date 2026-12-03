@@ -581,6 +581,15 @@ public class OutfitRecommendationService {
             if (shapeKeywords.stream().anyMatch(itemHay::contains)) {
                 affinity += 0.06;
             }
+            // New-Arrival Exposure Boost: recently added formal wardrobe pieces shine in gacha unless clashing with active mood
+            if (colorGate >= 0.5 && aestheticGate >= 0.80 && item.getCreatedAt() != null) {
+                LocalDateTime now = LocalDateTime.now();
+                if (item.getCreatedAt().isAfter(now.minusDays(7))) {
+                    affinity += 0.22;
+                } else if (item.getCreatedAt().isAfter(now.minusDays(14))) {
+                    affinity += 0.10;
+                }
+            }
             // Revive Idle Mode & gentle underused fairness boost
             int wears = item.getWearCount() != null ? item.getWearCount() : 0;
             if (reviveIdle && wears <= 2) {
@@ -588,9 +597,9 @@ public class OutfitRecommendationService {
             } else if (medianWear > 1.0 && wears <= medianWear * 0.4) {
                 affinity += 0.06;
             }
-            // Dislike / avoid previously rejected items
+            // Soft session/rotation cooldown for previously shown items
             if (excludeItemIds != null && excludeItemIds.contains(item.getId())) {
-                affinity -= 0.35;
+                affinity -= 0.30;
             }
 
             double total = weatherFactor * seasonFactor * recencyFactor * colorGate * aestheticGate * Math.max(0.05, affinity);
@@ -640,8 +649,11 @@ public class OutfitRecommendationService {
     }
 
     private double computeWeatherFactor(int temp, int thickness, String season, String category) {
-        double base = computeTempMatch(temp, thickness, season);
         String cat = Objects.toString(category, "").toLowerCase(Locale.ROOT);
+        if (("accessory".equals(cat) || "shoes".equals(cat) || "bag".equals(cat)) && temp > 10 && temp < 26) {
+            return 0.96;
+        }
+        double base = computeTempMatch(temp, thickness, season);
         if (temp >= 23 && thickness >= 3) {
             return 0.15;
         }
@@ -668,7 +680,7 @@ public class OutfitRecommendationService {
             return 0.30;
         } else {
             if (season.contains("spring") || season.contains("autumn")) return 1.0;
-            return 0.75;
+            return 0.90;
         }
     }
 
@@ -682,7 +694,7 @@ public class OutfitRecommendationService {
             return 0.35;
         } else {
             if (thickness == 2 || season.contains("spring") || season.contains("autumn")) return 1.0;
-            return 0.72;
+            return 0.86;
         }
     }
 
@@ -874,9 +886,11 @@ public class OutfitRecommendationService {
                                                    String scene, OutfitDto.RecommendRequest req, WardrobeItem anchor,
                                                    OutfitPlan basePlan, UserPreference pref, BigDecimal budget) {
         boolean restyleMode = isRestyleRequest(req);
+        Set<Long> excludeSet = req.getExcludeItemIds() != null
+                ? new HashSet<>(req.getExcludeItemIds()) : Collections.emptySet();
         List<WardrobeItem> sheetItems = restyleMode
                 ? selectRestyleContactSheetItems(scored, req.getReferencePieces(), 12)
-                : selectDiverseContactSheetItems(scored, anchor, weather.getTemp(), req.getUserQuery(), 12);
+                : selectDiverseContactSheetItems(scored, anchor, weather.getTemp(), req.getUserQuery(), excludeSet, 12);
         OutfitContactSheetService.ContactSheet sheet = contactSheetService.buildContactSheet(userId, sheetItems);
         Map<Long, String> idToSheetTag = new HashMap<>();
         if (sheet != null && sheet.tagToItemId() != null) {
@@ -885,7 +899,7 @@ public class OutfitRecommendationService {
             }
         }
 
-        int candidateLimit = restyleMode ? 30 : 25;
+        int candidateLimit = 36;
         List<Map<String, Object>> candidates = scored.stream().limit(candidateLimit).map(si -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", si.item.getId());
@@ -1182,41 +1196,37 @@ public class OutfitRecommendationService {
                     Collections.emptyList(), "已围绕你的场景诉求「" + q + "」在衣橱内检索最契合的单品完成搭配。", 94.5);
         }
 
-        // Default daily_weather driven recommendation
+        // Default daily_weather driven recommendation: draw across the whole scored wardrobe + active mood clusters
         int temp = weather.getTemp();
-        if (temp >= 25) {
-            pickBest(scored, wardrobe, chosen, "top", "白T", "纯白", excludeSet);
-            pickBest(scored, wardrobe, chosen, "bottom", "裙", "牛仔", excludeSet);
-            pickBest(scored, wardrobe, chosen, "shoes", "德训", "乐福", excludeSet);
-            pickBest(scored, wardrobe, chosen, "bag", "托特", "包", excludeSet);
-            List<OutfitDto.MissingSlotVo> missing = chosen.isEmpty() ? List.of(stripedTeeMissing()) : Collections.emptyList();
-            return new StylistOutput("清透燕麦 · 晴暖出街", orderedIds(chosen), missing,
-                    temp + "℃ 晴暖天气已自动过滤厚外套，优先挑选轻盈透气单品，延续低饱和燕麦画廊美学。", 94.0);
-        } else if (temp <= 11) {
-            pickBest(scored, wardrobe, chosen, "outerwear", "大衣", "外套", excludeSet);
-            pickBest(scored, wardrobe, chosen, "top", "背心", "针织", excludeSet);
-            pickBest(scored, wardrobe, chosen, "bottom", "阔腿", "牛仔", excludeSet);
-            pickBest(scored, wardrobe, chosen, "shoes", "乐福", "德训", excludeSet);
-            pickBest(scored, wardrobe, chosen, "bag", "托特", "包", excludeSet);
-            List<OutfitDto.MissingSlotVo> missing = chosen.containsKey("outerwear")
-                    ? Collections.emptyList() : List.of(suedeMissing());
-            return new StylistOutput("美拉德防风 · 降温保暖", orderedIds(chosen), missing,
-                    temp + "℃ 降温天气优先保障锁温与防风，内搭针织叠穿并兼顾暖调质感。", 95.0);
-        } else {
-            if (!excludeSet.isEmpty()) {
-                pickBest(scored, wardrobe, chosen, "outerwear", "风衣", "西装", excludeSet);
-            }
-            pickBest(scored, wardrobe, chosen, "top", "白T", "纯白", excludeSet);
-            pickBest(scored, wardrobe, chosen, "bottom", "牛仔", "阔腿", excludeSet);
-            pickBest(scored, wardrobe, chosen, "shoes", "乐福", "德训", excludeSet);
-            pickBest(scored, wardrobe, chosen, "bag", "托特", "包", excludeSet);
-            List<OutfitDto.MissingSlotVo> missing = chosen.containsKey("outerwear")
-                    ? Collections.emptyList() : List.of(trenchMissing());
-            return new StylistOutput("温柔通勤 · 轻松出门", orderedIds(chosen), missing,
-                    weather.getCity() + "当前 " + temp + "℃ " + weather.getCondition()
-                            + "，以衣橱已有单品构建利落基底，鞋包呼应大地色系，轻松拿捏通勤松弛感。",
-                    96.0);
+        List<StyleCluster> moodClusters = detectActiveClusters(scene, req.getUserQuery());
+        pickDynamicOutfitSlots(scored, chosen, temp, Objects.toString(req.getUserQuery(), ""), moodClusters, excludeSet);
+        WardrobeItem chosenOuter = chosen.get("outerwear");
+        if (chosenOuter != null && countClusterNegativeHits(chosenOuter, moodClusters) > 0) {
+            chosen.remove("outerwear");
         }
+        WardrobeItem heroDress = chosen.get("dress");
+        WardrobeItem heroTop = chosen.get("top");
+        String heroName = heroDress != null
+                ? heroDress.getName()
+                : (heroTop != null ? heroTop.getName() : (chosen.get("bottom") != null ? chosen.get("bottom").getName() : "精选造型"));
+        String moodPrefix = !moodClusters.isEmpty()
+                ? moodClusters.get(0).displayTitle()
+                : (temp >= 25 ? "清透晴暖" : temp <= 11 ? "秋冬暖调" : (weather.getCondition() + "松弛感"));
+        String themeTitle = moodPrefix + " · " + (heroName.length() > 8 ? heroName.substring(0, 8) : heroName);
+        List<OutfitDto.MissingSlotVo> missing = Collections.emptyList();
+        if (chosen.isEmpty()) {
+            missing = List.of(stripedTeeMissing());
+        } else if (temp <= 11 && !chosen.containsKey("outerwear")) {
+            missing = List.of(suedeMissing());
+        } else if (temp <= 20 && !chosen.containsKey("outerwear") && !chosen.containsKey("dress")) {
+            missing = List.of(trenchMissing());
+        }
+        String reasoning = heroDress != null
+                ? weather.getCity() + "当前 " + temp + "℃ " + weather.getCondition()
+                  + "，结合全衣橱新品与风格权重为你抽选「" + heroDress.getName() + "」为主角单品，搭配鞋包与协调配饰成套。"
+                : weather.getCity() + "当前 " + temp + "℃ " + weather.getCondition()
+                  + "，已综合衣橱全量单品与新品曝光权重搭配「" + heroName + "」整套造型。";
+        return new StylistOutput(themeTitle, orderedIds(chosen), missing, reasoning, 95.5);
     }
 
     public OutfitDto.PlanVo swapSlot(Long userId, Long planId, OutfitDto.SwapSlotRequest req) {
@@ -1880,11 +1890,12 @@ public class OutfitRecommendationService {
         Map<Long, WardrobeItem> wardrobeById = wardrobe.stream()
                 .collect(Collectors.toMap(WardrobeItem::getId, w -> w, (a, b) -> a));
 
-        // 1. Resolve ALL real garment images (both user uploads and /alta/pieces/ studio cutouts)
-        Map<String, StorageService.StoredImage> garmentImagesBySlot = new LinkedHashMap<>();
+        // 1. Resolve ALL real garment images keyed by unique pieceKey (slotKey#itemId) so multi-accessory items never overwrite each other
+        Map<String, StorageService.StoredImage> garmentImagesByPiece = new LinkedHashMap<>();
         List<OutfitDto.PlanSlotVo> allSlots = planVo.getSlots() != null ? planVo.getSlots() : Collections.emptyList();
         for (OutfitDto.PlanSlotVo slot : allSlots) {
-            if (garmentImagesBySlot.size() >= 6 || slot.getItem() == null) continue;
+            if (garmentImagesByPiece.size() >= 8 || slot.getItem() == null) continue;
+            String pieceKey = buildPieceKey(slot);
             StorageService.StoredImage gImg = storageService.readGarmentImageForAi(userId, slot.getItem().getProcessedImageUrl());
             if (gImg == null && slot.getItem().getId() != null) {
                 WardrobeItem entity = wardrobeById.get(slot.getItem().getId());
@@ -1892,30 +1903,39 @@ public class OutfitRecommendationService {
                     gImg = storageService.readGarmentImageForAi(userId, entity.getOriginalImageUrl());
                 }
             }
-            if (gImg != null && !garmentImagesBySlot.containsKey(slot.getSlotKey())) {
-                garmentImagesBySlot.put(slot.getSlotKey(), gImg);
+            if (gImg != null && !garmentImagesByPiece.containsKey(pieceKey)) {
+                garmentImagesByPiece.put(pieceKey, gImg);
             }
         }
 
-        // 2. Plan A — VLM Visual Feature Grounding: inspect real garment cutouts before generation
+        // 2. Plan A — VLM Visual Feature Grounding: inspect real garment cutouts keyed uniquely by pieceKey
         boolean usedVlmVisualExtraction = false;
         String vlmOverallPalette = null;
-        Map<String, JsonNode> extractedBySlot = new LinkedHashMap<>();
-        if (creds.visionActive() && !garmentImagesBySlot.isEmpty()) {
+        Map<String, JsonNode> extractedByPiece = new LinkedHashMap<>();
+        if (creds.visionActive() && !garmentImagesByPiece.isEmpty()) {
             try {
                 StringBuilder metaBuilder = new StringBuilder();
                 List<String> dataUris = new ArrayList<>();
+                List<String> sentPieceKeys = new ArrayList<>();
                 int idx = 1;
                 for (OutfitDto.PlanSlotVo slot : allSlots) {
-                    StorageService.StoredImage gImg = garmentImagesBySlot.get(slot.getSlotKey());
+                    String pieceKey = buildPieceKey(slot);
+                    StorageService.StoredImage gImg = garmentImagesByPiece.get(pieceKey);
                     if (gImg == null) continue;
                     String uri = llmClient.toCompactVisionDataUri(
-                            "garment_" + slot.getSlotKey(), gImg.mimeType(), gImg.bytes());
+                            "garment_" + pieceKey.replace("#", "_"), gImg.mimeType(), gImg.bytes());
                     if (uri == null) continue;
                     dataUris.add(uri);
+                    sentPieceKeys.add(pieceKey);
+                    String subCat = slot.getItem().getSubCategory();
                     metaBuilder.append("[图").append(idx++).append("] ")
-                            .append("slotKey=").append(slot.getSlotKey())
-                            .append(" (").append(slot.getSlotLabel()).append("): ")
+                            .append("pieceKey=").append(pieceKey)
+                            .append(" slotKey=").append(slot.getSlotKey())
+                            .append(" (").append(slot.getSlotLabel());
+                    if (subCat != null && !subCat.isBlank()) {
+                        metaBuilder.append("/").append(subCat.trim());
+                    }
+                    metaBuilder.append("): ")
                             .append(Objects.toString(slot.getItem().getColor(), ""))
                             .append(" ")
                             .append(Objects.toString(slot.getItem().getName(), ""))
@@ -1925,13 +1945,29 @@ public class OutfitRecommendationService {
                     JsonNode vlmNode = llmClient.extractOutfitVisualDetails(creds, metaBuilder.toString(), dataUris);
                     if (vlmNode != null && vlmNode.path("items").isArray()) {
                         vlmOverallPalette = vlmNode.path("overallPalette").asText(null);
-                        for (JsonNode itemNode : vlmNode.path("items")) {
-                            String sKey = itemNode.path("slotKey").asText("");
-                            if (!sKey.isBlank()) {
-                                extractedBySlot.put(sKey, itemNode);
+                        JsonNode itemsArr = vlmNode.path("items");
+                        boolean exactSizeMatch = itemsArr.size() == sentPieceKeys.size();
+                        for (int i = 0; i < itemsArr.size(); i++) {
+                            JsonNode itemNode = itemsArr.get(i);
+                            String pKey = itemNode.path("pieceKey").asText("").trim();
+                            String targetKey = (!pKey.isBlank() && sentPieceKeys.contains(pKey)) ? pKey : null;
+                            if (targetKey == null && exactSizeMatch) {
+                                targetKey = sentPieceKeys.get(i);
+                            } else if (targetKey == null) {
+                                String sKey = itemNode.path("slotKey").asText("").trim();
+                                for (String candidateKey : sentPieceKeys) {
+                                    if (!extractedByPiece.containsKey(candidateKey)
+                                            && (candidateKey.equals(sKey) || candidateKey.startsWith(sKey + "#"))) {
+                                        targetKey = candidateKey;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (targetKey != null && !targetKey.isBlank()) {
+                                extractedByPiece.put(targetKey, itemNode);
                             }
                         }
-                        usedVlmVisualExtraction = !extractedBySlot.isEmpty();
+                        usedVlmVisualExtraction = !extractedByPiece.isEmpty();
                     }
                 }
             } catch (Exception ex) {
@@ -1939,15 +1975,17 @@ public class OutfitRecommendationService {
             }
         }
 
-        // 3. Build structured piece features (Chinese editorial report + detailed English prompt)
+        // 3. Build structured piece features with authoritative-metadata conflict validation
         List<OutfitDto.VisualPieceFeatureVo> pieceFeatures = new ArrayList<>();
         for (OutfitDto.PlanSlotVo slot : allSlots) {
             WardrobeDto.ItemVo item = slot.getItem();
             if (item == null) continue;
-            JsonNode extracted = extractedBySlot.get(slot.getSlotKey());
+            String pieceKey = buildPieceKey(slot);
+            JsonNode extracted = extractedByPiece.get(pieceKey);
             String zhSummary = extracted != null ? extracted.path("zhSummary").asText("").trim() : "";
             String enPrompt = extracted != null ? extracted.path("enPrompt").asText("").trim() : "";
-            boolean grounded = !zhSummary.isBlank() && !enPrompt.isBlank();
+            boolean conflict = hasVisualMetadataConflict(slot, zhSummary);
+            boolean grounded = !conflict && !zhSummary.isBlank() && !enPrompt.isBlank();
             if (!grounded) {
                 zhSummary = buildFallbackZhSummary(slot);
                 enPrompt = buildFallbackEnPrompt(slot);
@@ -1999,12 +2037,13 @@ public class OutfitRecommendationService {
         }
         int attachedGarmentCount = 0;
         for (OutfitDto.PlanSlotVo slot : allSlots) {
-            StorageService.StoredImage gImg = garmentImagesBySlot.get(slot.getSlotKey());
+            String pieceKey = buildPieceKey(slot);
+            StorageService.StoredImage gImg = garmentImagesByPiece.get(pieceKey);
             if (gImg != null) {
                 String ext = "image/png".equals(gImg.mimeType()) ? "png"
                         : "image/webp".equals(gImg.mimeType()) ? "webp" : "jpg";
                 refInputs.add(new MultimodalLlmClient.ReferenceImageInput(
-                        "garment_" + slot.getSlotKey() + "." + ext, gImg.mimeType(), gImg.bytes()));
+                        "garment_" + pieceKey.replace("#", "_") + "." + ext, gImg.mimeType(), gImg.bytes()));
                 attachedGarmentCount++;
             }
         }
@@ -2017,7 +2056,7 @@ public class OutfitRecommendationService {
             prompt.append("The garment reference images show the exact clothing pieces to wear — faithfully reproduce each piece's silhouette, neckline, collar, color shade, fabric texture, buttons, pockets, and footwear shape without redesigning them. ");
         }
         boolean hasGeneralLegwear = pieceFeatures.stream()
-                .anyMatch(p -> isLegwearItem(p.getName(), p.getZhSummary()));
+                .anyMatch(p -> isLegwearItem(p.getSlotKey(), null, p.getName(), p.getZhSummary()));
         boolean hasGeneralBag = pieceFeatures.stream()
                 .anyMatch(p -> "bag".equals(p.getSlotKey()));
 
@@ -2079,7 +2118,6 @@ public class OutfitRecommendationService {
                 OutfitDto.PlanSlotVo bottomOnlySlot = findSlotByKey(allSlots, "bottom");
                 OutfitDto.PlanSlotVo shoesSlot = findSlotByKey(allSlots, "shoes");
                 OutfitDto.PlanSlotVo bagSlot = findSlotByKey(allSlots, "bag");
-                OutfitDto.PlanSlotVo accessorySlot = findSlotByKey(allSlots, "accessory");
 
                 String upperPref = req != null && req.getUpperGarmentPreference() != null
                         ? req.getUpperGarmentPreference().trim().toLowerCase(Locale.ROOT)
@@ -2087,7 +2125,7 @@ public class OutfitRecommendationService {
 
                 if (onePieceSlot != null) {
                     baseOrder.add(onePieceSlot);
-                    if (outerwearSlot != null && !Objects.equals(outerwearSlot.getSlotKey(), onePieceSlot.getSlotKey())) {
+                    if (outerwearSlot != null && !Objects.equals(buildPieceKey(outerwearSlot), buildPieceKey(onePieceSlot))) {
                         baseOrder.add(outerwearSlot);
                     }
                 } else if ("top".equals(upperPref)) {
@@ -2100,12 +2138,19 @@ public class OutfitRecommendationService {
                     if (bottomOnlySlot != null) baseOrder.add(bottomOnlySlot);
                 }
                 if (shoesSlot != null) baseOrder.add(shoesSlot);
-                if (accessorySlot != null) baseOrder.add(accessorySlot);
+                // Preserve ALL accessory pieces (e.g. hairclip + bowtie + stockings) instead of picking only the first
+                for (OutfitDto.PlanSlotVo accSlot : allSlots) {
+                    if (accSlot != null && "accessory".equalsIgnoreCase(accSlot.getSlotKey())) {
+                        baseOrder.add(accSlot);
+                    }
+                }
                 if (bagSlot != null) baseOrder.add(bagSlot);
                 for (OutfitDto.PlanSlotVo extraSlot : allSlots) {
-                    if (extraSlot != null && extraSlot.getItem() != null && baseOrder.stream()
-                            .noneMatch(s -> Objects.equals(s.getSlotKey(), extraSlot.getSlotKey()))) {
-                        baseOrder.add(extraSlot);
+                    if (extraSlot != null && extraSlot.getItem() != null) {
+                        String extraKey = buildPieceKey(extraSlot);
+                        if (baseOrder.stream().noneMatch(s -> Objects.equals(buildPieceKey(s), extraKey))) {
+                            baseOrder.add(extraSlot);
+                        }
                     }
                 }
 
@@ -2122,17 +2167,17 @@ public class OutfitRecommendationService {
                 }
 
                 int maxGarments = DashScopeVtonClient.maxGarmentsForModel(creds.vtonModel());
-                Map<String, OutfitDto.VisualPieceFeatureVo> featureBySlot = new LinkedHashMap<>();
+                Map<String, OutfitDto.VisualPieceFeatureVo> featureByPiece = new LinkedHashMap<>();
                 for (OutfitDto.VisualPieceFeatureVo pf : pieceFeatures) {
-                    featureBySlot.putIfAbsent(pf.getSlotKey(), pf);
+                    featureByPiece.putIfAbsent(buildPieceKey(pf), pf);
                 }
 
                 List<DashScopeVtonClient.GarmentImageInput> garmentInputs = new ArrayList<>();
                 List<QcGarmentSpec> qcSpecs = new ArrayList<>();
-                Set<String> appliedSlotKeys = new LinkedHashSet<>();
-                Set<String> seenCandidateSlots = new LinkedHashSet<>();
+                Set<String> appliedPieceKeys = new LinkedHashSet<>();
+                Set<String> seenCandidatePieces = new LinkedHashSet<>();
                 List<OutfitDto.PlanSlotVo> overflowSlots = new ArrayList<>();
-                Set<String> textInjectedSlotKeys = new LinkedHashSet<>();
+                Set<String> textInjectedPieceKeys = new LinkedHashSet<>();
                 boolean hasLegwearInBatch = false;
                 boolean hasOuterwearAndTop = outerwearSlot != null && topOnlySlot != null;
 
@@ -2140,7 +2185,9 @@ public class OutfitRecommendationService {
                 vtonPrompt.append("高定时尚全套虚拟试穿合成。请以[图1]中的人物作为试穿模特，严格保持[图1]模特的面部五官、发型、肤色、头身比例与自然站姿不变，全身从头到脚完整入镜。\n");
 
                 for (OutfitDto.PlanSlotVo candidate : orderedCandidates) {
-                    if (candidate == null || !seenCandidateSlots.add(candidate.getSlotKey())) {
+                    if (candidate == null) continue;
+                    String pieceKey = buildPieceKey(candidate);
+                    if (!seenCandidatePieces.add(pieceKey)) {
                         continue;
                     }
                     if (garmentInputs.size() >= maxGarments) {
@@ -2155,19 +2202,20 @@ public class OutfitRecommendationService {
                         overflowSlots.add(candidate);
                         continue;
                     }
-                    appliedSlotKeys.add(candidate.getSlotKey());
+                    appliedPieceKeys.add(pieceKey);
                     int imgIdx = garmentInputs.size() + 2;
-                    OutfitDto.VisualPieceFeatureVo pf = featureBySlot.get(candidate.getSlotKey());
+                    OutfitDto.VisualPieceFeatureVo pf = featureByPiece.get(pieceKey);
                     String itemName = candidate.getItem() != null ? Objects.toString(candidate.getItem().getName(), candidate.getSlotLabel()) : candidate.getSlotLabel();
+                    String subCategory = candidate.getItem() != null ? Objects.toString(candidate.getItem().getSubCategory(), "") : "";
                     String zhDesc = pf != null && pf.getZhSummary() != null ? pf.getZhSummary() : buildFallbackZhSummary(candidate);
-                    if (isLegwearItem(itemName, zhDesc)) {
+                    if (isLegwearItem(candidate.getSlotKey(), subCategory, itemName, zhDesc)) {
                         hasLegwearInBatch = true;
                     }
                     garmentInputs.add(new DashScopeVtonClient.GarmentImageInput(candidate.getSlotLabel(), itemName, garmentDataUri));
-                    qcSpecs.add(new QcGarmentSpec(candidate.getSlotKey(), candidate.getSlotLabel(), itemName, garmentDataUri));
+                    qcSpecs.add(new QcGarmentSpec(pieceKey, candidate.getSlotKey(), candidate.getSlotLabel(), subCategory, itemName, garmentDataUri));
                     vtonPrompt.append("- [图").append(imgIdx).append("] 为本套搭配的").append(candidate.getSlotLabel())
                             .append("「").append(itemName).append("」（").append(zhDesc).append("）")
-                            .append(buildVtonPlacementInstruction(candidate.getSlotKey(), itemName, zhDesc, imgIdx, hasOuterwearAndTop))
+                            .append(buildVtonPlacementInstruction(candidate.getSlotKey(), subCategory, itemName, zhDesc, imgIdx, hasOuterwearAndTop))
                             .append("\n");
                 }
 
@@ -2178,16 +2226,18 @@ public class OutfitRecommendationService {
                         vtonPrompt.append("【超出参考图上限的文字搭配补充】（因单次多图参考上限为 ").append(maxGarments)
                                 .append(" 件，以下单品无独立参考图，请严格依据文字特征自然绘制融入整体造型）：\n");
                         for (OutfitDto.PlanSlotVo overflow : overflowSlots) {
-                            OutfitDto.VisualPieceFeatureVo pf = featureBySlot.get(overflow.getSlotKey());
+                            String overflowKey = buildPieceKey(overflow);
+                            OutfitDto.VisualPieceFeatureVo pf = featureByPiece.get(overflowKey);
                             String itemName = overflow.getItem() != null
                                     ? Objects.toString(overflow.getItem().getName(), overflow.getSlotLabel())
                                     : overflow.getSlotLabel();
+                            String subCategory = overflow.getItem() != null ? Objects.toString(overflow.getItem().getSubCategory(), "") : "";
                             String zhDesc = pf != null && pf.getZhSummary() != null ? pf.getZhSummary() : buildFallbackZhSummary(overflow);
-                            if (isLegwearItem(itemName, zhDesc)) {
+                            if (isLegwearItem(overflow.getSlotKey(), subCategory, itemName, zhDesc)) {
                                 hasLegwearInBatch = true;
                             }
-                            vtonPrompt.append(buildOverflowTextPromptLine(overflow, itemName, zhDesc)).append("\n");
-                            textInjectedSlotKeys.add(overflow.getSlotKey());
+                            vtonPrompt.append(buildOverflowTextPromptLine(overflow, subCategory, itemName, zhDesc)).append("\n");
+                            textInjectedPieceKeys.add(overflowKey);
                         }
                     }
                     if (hasLegwearInBatch) {
@@ -2217,7 +2267,9 @@ public class OutfitRecommendationService {
                             String fixHint = (qcEval.correctionHint() != null && !qcEval.correctionHint().isBlank())
                                     ? qcEval.correctionHint()
                                     : String.join("；", qcEval.issues());
-                            String retryPrompt = vtonPrompt + "\n【重要质检修正，请严格避免上一版问题】" + fixHint;
+                            String cleanFixHint = sanitizeQcCorrectionHint(fixHint, hasLegwearInBatch);
+                            String retryPrompt = vtonPrompt + "\n【重要质检修正，请严格避免上一版问题】"
+                                    + (cleanFixHint.isBlank() ? fixHint : cleanFixHint);
                             try {
                                 DashScopeVtonClient.VtonResult vtonRetry = dashScopeVtonClient.runMultiImageTryOn(
                                         creds.vtonApiKey(),
@@ -2247,14 +2299,15 @@ public class OutfitRecommendationService {
                     plan.setTryOnImageUrl(saved.url());
                     outfitPlanMapper.updateById(plan);
 
-                    Set<String> finalMissingSlots = qcEval.executed()
+                    Set<String> finalMissingKeys = qcEval.executed()
                             ? new LinkedHashSet<>(qcEval.missingSlotKeys())
                             : Collections.emptySet();
                     List<String> appliedLabels = new ArrayList<>();
                     int appliedCount = 0;
                     for (OutfitDto.VisualPieceFeatureVo pf : pieceFeatures) {
-                        if (appliedSlotKeys.contains(pf.getSlotKey())) {
-                            if (finalMissingSlots.contains(pf.getSlotKey())) {
+                        String pKey = buildPieceKey(pf);
+                        if (appliedPieceKeys.contains(pKey)) {
+                            if (finalMissingKeys.contains(pKey) || finalMissingKeys.contains(pf.getSlotKey())) {
                                 pf.setVtonApplied(false);
                                 pf.setVtonStatus("missing");
                                 pf.setVtonStatusNote("VLM 质检检测到本次成图未能呈现该单品，可点击重新生成或调整单品");
@@ -2265,7 +2318,7 @@ public class OutfitRecommendationService {
                                 appliedCount++;
                                 appliedLabels.add(pf.getSlotLabel());
                             }
-                        } else if (textInjectedSlotKeys.contains(pf.getSlotKey())) {
+                        } else if (textInjectedPieceKeys.contains(pKey)) {
                             pf.setVtonApplied(false);
                             pf.setVtonStatus("text_reference");
                             pf.setVtonStatusNote("受多图试穿单次 " + maxGarments + " 件参考图上限限制，已转为文字描述融入画面");
@@ -2303,7 +2356,7 @@ public class OutfitRecommendationService {
                         qcNotice = retryCount > 0
                                 ? "（已自动质检并重画通过：" + qcEval.score() + "分）"
                                 : "（已通过 VLM 质检：" + qcEval.score() + "分）";
-                    } else if (!finalMissingSlots.isEmpty()) {
+                    } else if (!finalMissingKeys.isEmpty()) {
                         qcNotice = "（" + (retryCount > 0 ? "已自动重画复检：" : "VLM 质检提示：")
                                 + qcEval.score() + "分，部分单品未能呈现已如实标注）";
                     } else {
@@ -2358,13 +2411,16 @@ public class OutfitRecommendationService {
                     List<QcGarmentSpec> generalQcSpecs = new ArrayList<>();
                     for (OutfitDto.PlanSlotVo slot : allSlots) {
                         if (slot == null || slot.getItem() == null) continue;
-                        StorageService.StoredImage gImg = garmentImagesBySlot.get(slot.getSlotKey());
+                        String pieceKey = buildPieceKey(slot);
+                        StorageService.StoredImage gImg = garmentImagesByPiece.get(pieceKey);
                         String gUri = gImg != null
-                                ? llmClient.toCompactVisionDataUri("garment_" + slot.getSlotKey() + ".jpg", gImg.mimeType(), gImg.bytes())
+                                ? llmClient.toCompactVisionDataUri("garment_" + pieceKey.replace("#", "_") + ".jpg", gImg.mimeType(), gImg.bytes())
                                 : null;
                         generalQcSpecs.add(new QcGarmentSpec(
+                                pieceKey,
                                 slot.getSlotKey(),
                                 slot.getSlotLabel(),
+                                Objects.toString(slot.getItem().getSubCategory(), ""),
                                 Objects.toString(slot.getItem().getName(), slot.getSlotLabel()),
                                 gUri
                         ));
@@ -2374,7 +2430,8 @@ public class OutfitRecommendationService {
                         String fixHint = (qcEval.correctionHint() != null && !qcEval.correctionHint().isBlank())
                                 ? qcEval.correctionHint()
                                 : String.join("; ", qcEval.issues());
-                        String retryPrompt = activePrompt + " CRITICAL FIX: " + fixHint;
+                        String cleanFixHint = sanitizeQcCorrectionHint(fixHint, hasGeneralLegwear);
+                        String retryPrompt = activePrompt + " CRITICAL FIX: " + (cleanFixHint.isBlank() ? fixHint : cleanFixHint);
                         try {
                             MultimodalLlmClient.GeneratedImageResult genRetry = llmClient.generateEditorialTryOn(
                                     creds, retryPrompt, refInputs, generationMode);
@@ -2415,7 +2472,7 @@ public class OutfitRecommendationService {
                 if (qcEval.executed() && !qcEval.missingSlotKeys().isEmpty()) {
                     Set<String> generalMissing = new LinkedHashSet<>(qcEval.missingSlotKeys());
                     for (OutfitDto.VisualPieceFeatureVo pf : pieceFeatures) {
-                        if (generalMissing.contains(pf.getSlotKey())) {
+                        if (generalMissing.contains(buildPieceKey(pf)) || generalMissing.contains(pf.getSlotKey())) {
                             pf.setVtonApplied(false);
                             pf.setVtonStatus("missing");
                             pf.setVtonStatusNote("VLM 质检检测到本次成图未能呈现该单品");
@@ -2425,7 +2482,7 @@ public class OutfitRecommendationService {
 
                 OutfitDto.TryOnVisualReportVo visualReport = OutfitDto.TryOnVisualReportVo.builder()
                         .usedRealVlm(usedVlmVisualExtraction)
-                        .referencedGarmentCount(garmentImagesBySlot.size())
+                        .referencedGarmentCount(garmentImagesByPiece.size())
                         .usedGarmentImagesInGen(garmentsAppliedInGen)
                         .engineType("general_image")
                         .vtonFallbackReason(vtonFallbackReason)
@@ -2447,7 +2504,7 @@ public class OutfitRecommendationService {
                     noticeMsg = "已直接携带本套 " + attachedGarmentCount + " 件单品原图与 VLM 视觉特征（"
                             + creds.imageModel() + " · " + gen.endpointUsed() + "）完成高保真上身融合";
                 } else if (usedVlmVisualExtraction) {
-                    noticeMsg = "已通过 VLM 看图提取 " + garmentImagesBySlot.size() + " 件单品精细版型/面料特征并注入生图（"
+                    noticeMsg = "已通过 VLM 看图提取 " + garmentImagesByPiece.size() + " 件单品精细版型/面料特征并注入生图（"
                             + creds.imageModel() + " · " + gen.endpointUsed() + "）";
                 } else {
                     noticeMsg = "已通过服务端生图接口（" + creds.imageModel() + " · " + gen.endpointUsed() + "）生成上身杂志预览图";
@@ -2491,7 +2548,7 @@ public class OutfitRecommendationService {
                 }
                 OutfitDto.TryOnVisualReportVo fallbackReport = OutfitDto.TryOnVisualReportVo.builder()
                         .usedRealVlm(usedVlmVisualExtraction)
-                        .referencedGarmentCount(garmentImagesBySlot.size())
+                        .referencedGarmentCount(garmentImagesByPiece.size())
                         .usedGarmentImagesInGen(false)
                         .engineType("editorial_fallback")
                         .vtonFallbackReason(vtonFallbackReason)
@@ -2520,7 +2577,7 @@ public class OutfitRecommendationService {
         outfitPlanMapper.updateById(plan);
         OutfitDto.TryOnVisualReportVo offlineReport = OutfitDto.TryOnVisualReportVo.builder()
                 .usedRealVlm(false)
-                .referencedGarmentCount(garmentImagesBySlot.size())
+                .referencedGarmentCount(garmentImagesByPiece.size())
                 .usedGarmentImagesInGen(false)
                 .engineType("editorial_fallback")
                 .vtonFallbackReason(vtonFallbackReason)
@@ -2548,9 +2605,97 @@ public class OutfitRecommendationService {
                 .build();
     }
 
+    private String buildPieceKey(OutfitDto.PlanSlotVo slot) {
+        if (slot == null) return "";
+        String slotKey = Objects.toString(slot.getSlotKey(), "item").trim();
+        Long itemId = slot.getItem() != null ? slot.getItem().getId() : null;
+        return (itemId != null && itemId > 0) ? (slotKey + "#" + itemId) : slotKey;
+    }
+
+    private String buildPieceKey(OutfitDto.VisualPieceFeatureVo pf) {
+        if (pf == null) return "";
+        String slotKey = Objects.toString(pf.getSlotKey(), "item").trim();
+        Long itemId = pf.getItemId();
+        return (itemId != null && itemId > 0) ? (slotKey + "#" + itemId) : slotKey;
+    }
+
+    private String resolveColorFamily(String text) {
+        if (text == null || text.isBlank()) return "";
+        String t = text.toLowerCase(Locale.ROOT);
+        if (t.matches(".*(酒红|玫红|正红|绯红|大红|红色|赤红|crimson|burgundy|\\bred\\b|红).*") && !t.contains("网红")) return "red";
+        if (t.matches(".*(粉色|柔粉|藕粉|裸粉|芭比粉|粉红|淡粉|pink|rose).*")) return "pink";
+        if (t.matches(".*(薄荷绿|墨绿|军绿|橄榄绿|绿色|青绿|emerald|mint|olive|\\bgreen\\b|绿).*")) return "green";
+        if (t.matches(".*(深蓝|宝蓝|藏青|靛蓝|天蓝|牛仔蓝|蓝色|navy|cobalt|\\bblue\\b|蓝).*")) return "blue";
+        if (t.matches(".*(香芋紫|紫色|紫罗兰|purple|violet|lavender|紫).*")) return "purple";
+        if (t.matches(".*(鹅黄|柠檬黄|姜黄|黄色|amber|\\byellow\\b|金黄).*")) return "yellow";
+        if (t.matches(".*(焦糖|卡其|深棕|浅棕|咖啡|驼色|棕色|brown|camel|khaki|coffee).*")) return "brown";
+        if (t.matches(".*(炭黑|纯黑|黑色|漆黑|black|charcoal).*")) return "black";
+        if (t.matches(".*(纯白|米白|乳白|象牙白|白色|white|ivory).*")) return "white";
+        return "";
+    }
+
+    private boolean hasVisualMetadataConflict(OutfitDto.PlanSlotVo slot, String zhSummary) {
+        if (slot == null || slot.getItem() == null || zhSummary == null || zhSummary.isBlank()) {
+            return false;
+        }
+        WardrobeDto.ItemVo item = slot.getItem();
+        String slotKey = Objects.toString(slot.getSlotKey(), "").toLowerCase(Locale.ROOT);
+        String metaText = (Objects.toString(item.getSubCategory(), "") + " " + Objects.toString(item.getName(), "")).toLowerCase(Locale.ROOT);
+        String sum = zhSummary.toLowerCase(Locale.ROOT);
+
+        // 1. Guard sub-category integrity (especially among multiple accessories)
+        if ("accessory".equals(slotKey)) {
+            boolean metaHeadwear = metaText.matches(".*(发饰|发夹|发卡|发箍|兔耳|头饰|贝雷|鸭舌|渔夫|帽).*");
+            boolean metaEarring = metaText.matches(".*(耳环|耳饰|耳钉|耳夹).*");
+            boolean metaNeckwear = metaText.matches(".*(领结|领带|项链|项圈|choker|围巾|丝巾|披肩).*");
+            boolean metaLegwear = isLegwearItem(slotKey, item.getSubCategory(), item.getName(), "");
+            boolean metaWrist = metaText.matches(".*(袖口|袖饰|手链|手镯|腕表|手套).*");
+
+            boolean sumLegwear = LEGWEAR_PATTERN.matcher(sum).matches();
+            boolean sumHeadwear = sum.matches(".*(发饰|发夹|发卡|发箍|兔耳|头饰|帽).*");
+            boolean sumNeckwear = sum.matches(".*(领结|领带|项链|项圈|围巾|丝巾).*");
+            boolean sumEarring = sum.matches(".*(耳环|耳饰|耳钉|耳夹).*");
+
+            if (metaHeadwear && (sumLegwear || sumNeckwear || sumEarring || sum.contains("高跟鞋") || sum.contains("短裙"))) return true;
+            if (metaEarring && (sumLegwear || sumNeckwear || sumHeadwear)) return true;
+            if (metaNeckwear && (sumLegwear || sumHeadwear || sumEarring)) return true;
+            if (metaLegwear && (sumHeadwear || sumNeckwear || sumEarring || sum.contains("高跟鞋"))) return true;
+            if (metaWrist && (sumLegwear || sumNeckwear || sumHeadwear)) return true;
+        } else if ("shoes".equals(slotKey) && (sum.contains("丝袜") || sum.contains("连裤袜") || sum.contains("上衣"))) {
+            return true;
+        } else if ("top".equals(slotKey) && (sum.contains("丝袜") || sum.contains("连裤袜") || sum.contains("高跟鞋"))) {
+            return true;
+        }
+
+        // 2. Guard main hue truth (e.g. item is "红色高跟鞋" while VLM writes "黑色高跟鞋")
+        String declaredColorFamily = resolveColorFamily(Objects.toString(item.getColor(), "") + " " + Objects.toString(item.getName(), ""));
+        String summaryColorFamily = resolveColorFamily(zhSummary);
+        if (!declaredColorFamily.isEmpty() && !summaryColorFamily.isEmpty() && !declaredColorFamily.equals(summaryColorFamily)) {
+            return true;
+        }
+        return false;
+    }
+
+    private String sanitizeQcCorrectionHint(String fixHint, boolean hasLegwearInBatch) {
+        if (fixHint == null || fixHint.isBlank()) return "";
+        String[] clauses = fixHint.split("[；;。\n]+");
+        List<String> kept = new ArrayList<>();
+        for (String c : clauses) {
+            String trimmed = c.trim();
+            if (trimmed.isEmpty()) continue;
+            if (hasLegwearInBatch && trimmed.matches(".*(移除|去掉|去除|删除|取消|不要穿|不穿).*(丝袜|黑丝|白丝|渔网|过膝袜|连裤袜|长筒袜).*")) {
+                continue;
+            }
+            kept.add(trimmed);
+        }
+        return String.join("；", kept);
+    }
+
     private record QcGarmentSpec(
+            String pieceKey,
             String slotKey,
             String slotLabel,
+            String subCategory,
             String name,
             String imageDataUri
     ) {}
@@ -2613,7 +2758,9 @@ public class OutfitRecommendationService {
                 for (int i = 0; i < checkedGarments.size(); i++) {
                     QcGarmentSpec spec = checkedGarments.get(i);
                     if (spec == null) continue;
-                    String label = spec.slotLabel() + "「" + spec.name() + "」（slotKey=" + spec.slotKey() + "）";
+                    String subPart = (spec.subCategory() != null && !spec.subCategory().isBlank())
+                            ? "/" + spec.subCategory().trim() : "";
+                    String label = spec.slotLabel() + subPart + "「" + spec.name() + "」（pieceKey=" + spec.pieceKey() + ", slotKey=" + spec.slotKey() + "）";
                     garmentSpecsText.add(label);
                     if (spec.imageDataUri() != null && !spec.imageDataUri().isBlank() && uris.size() < 6) {
                         uris.add(spec.imageDataUri());
@@ -2660,7 +2807,7 @@ public class OutfitRecommendationService {
     }
 
     private static final Pattern LEGWEAR_PATTERN = Pattern.compile(
-            ".*(丝袜|黑丝|白丝|渔网|过膝袜|吊带袜|连裤袜|打底袜|打底裤袜|长筒袜|大腿袜|堆堆袜|中筒袜|小腿袜|袜套|长袜|短袜|袜子|stocking|tights|pantyhose|garter|socks).*",
+            ".*(丝袜|连裤袜|打底袜|打底裤袜|过膝袜|吊带袜|渔网袜|渔网丝袜|长筒袜|大腿袜|堆堆袜|中筒袜|小腿袜|袜套|长袜|短袜|袜子|黑丝(?!绒)|白丝(?!绒)|肉丝(?!绒)|stocking|tights|pantyhose|garter|socks).*",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -2669,17 +2816,36 @@ public class OutfitRecommendationService {
     );
 
     private boolean isLegwearItem(String itemName, String zhDesc) {
-        String combined = (Objects.toString(itemName, "") + " " + Objects.toString(zhDesc, "")).trim();
-        return !combined.isEmpty() && LEGWEAR_PATTERN.matcher(combined).matches();
+        return isLegwearItem(null, null, itemName, zhDesc);
+    }
+
+    private boolean isLegwearItem(String slotKey, String subCategory, String itemName, String zhDesc) {
+        String key = Objects.toString(slotKey, "").trim().toLowerCase(Locale.ROOT);
+        if ("top".equals(key) || "outerwear".equals(key) || "dress".equals(key)
+                || "shoes".equals(key) || "bag".equals(key)) {
+            return false;
+        }
+        String meta = (Objects.toString(subCategory, "") + " " + Objects.toString(itemName, "")).trim();
+        if (!meta.isEmpty()) {
+            if (LEGWEAR_PATTERN.matcher(meta).matches()) {
+                return true;
+            }
+            if (meta.toLowerCase(Locale.ROOT).matches(".*(发饰|发夹|发卡|发箍|兔耳|头饰|耳环|耳饰|耳钉|领结|领带|项链|围巾|丝巾|袖口|袖饰|手链|手镯|手套|腰带|墨镜|眼镜|帽).*")) {
+                return false;
+            }
+        }
+        String desc = Objects.toString(zhDesc, "").trim();
+        return !desc.isEmpty() && LEGWEAR_PATTERN.matcher(desc).matches();
     }
 
     private String buildVtonPlacementInstruction(String slotKey,
+                                                 String subCategory,
                                                  String itemName,
                                                  String zhDesc,
                                                  int imgIdx,
                                                  boolean hasOuterwearAndTop) {
         String key = Objects.toString(slotKey, "").toLowerCase(Locale.ROOT);
-        if (isLegwearItem(itemName, zhDesc)) {
+        if (isLegwearItem(slotKey, subCategory, itemName, zhDesc)) {
             return "：请严格 1:1 还原[图" + imgIdx + "]的色彩深浅、半透质感、蕾丝/蝴蝶结/吊带/纹理细节，【必须完整穿着在[图1]模特的双腿上】（从大腿/膝上到小腿与脚踝清晰可见），严禁双腿裸露或光腿出镜。";
         }
         if ("bag".equals(key)) {
@@ -2689,17 +2855,24 @@ public class OutfitRecommendationService {
             return "：请严格 1:1 还原[图" + imgIdx + "]的鞋型轮廓、鞋跟高度、颜色材质与扣带/装饰细节，真实自然地穿在[图1]模特双脚上，确保全身从头到脚完整入镜不裁切鞋履。";
         }
         if ("accessory".equals(key)) {
-            String lower = (Objects.toString(itemName, "") + " " + Objects.toString(zhDesc, "")).toLowerCase(Locale.ROOT);
-            if (lower.matches(".*(帽|贝雷|鸭舌|渔夫|发箍|头饰|发夹|蝴蝶结发).*")) {
-                return "：请严格 1:1 还原[图" + imgIdx + "]的头饰/帽型细节，自然佩戴在[图1]模特头部对应位置且清晰可见。";
+            String authLower = (Objects.toString(subCategory, "") + " " + Objects.toString(itemName, "")).toLowerCase(Locale.ROOT).trim();
+            String searchLower = !authLower.isEmpty() ? authLower : Objects.toString(zhDesc, "").toLowerCase(Locale.ROOT);
+            if (searchLower.matches(".*(发饰|发夹|发卡|发箍|兔耳|头饰|蝴蝶结发|帽|贝雷|鸭舌|渔夫).*")) {
+                return "：请严格 1:1 还原[图" + imgIdx + "]的头饰/帽型细节，自然佩戴在[图1]模特头部/发侧对应位置且清晰可见，不可戴在颈部。";
             }
-            if (lower.matches(".*(围巾|丝巾|披肩|领带|领结|项圈|choker|项链).*")) {
-                return "：请严格 1:1 还原[图" + imgIdx + "]的配饰质感与色彩，自然佩戴在[图1]模特颈肩部位且清晰可见。";
+            if (searchLower.matches(".*(耳环|耳饰|耳钉|耳夹).*")) {
+                return "：请严格 1:1 还原[图" + imgIdx + "]的耳饰造型与材质细节，清晰佩戴在[图1]模特双耳部位。";
             }
-            if (lower.matches(".*(墨镜|太阳镜|眼镜).*")) {
+            if (searchLower.matches(".*(围巾|丝巾|披肩|领带|领结|项圈|choker|项链).*")) {
+                return "：请严格 1:1 还原[图" + imgIdx + "]的配饰质感与色彩，自然佩戴在[图1]模特颈肩领口部位且清晰可见。";
+            }
+            if (searchLower.matches(".*(袖口|袖饰|手链|手镯|腕表|手套).*")) {
+                return "：请严格 1:1 还原[图" + imgIdx + "]的腕饰/袖饰细节，自然佩戴在[图1]模特手腕与前臂位置且清晰可见。";
+            }
+            if (searchLower.matches(".*(墨镜|太阳镜|眼镜).*")) {
                 return "：请严格 1:1 还原[图" + imgIdx + "]的镜框细节，自然佩戴在[图1]模特面部眼部。";
             }
-            if (lower.matches(".*(腰带|皮带|腰链).*")) {
+            if (searchLower.matches(".*(腰带|皮带|腰链).*")) {
                 return "：请严格 1:1 还原[图" + imgIdx + "]的腰带扣头与质感，系在[图1]模特腰部对应位置。";
             }
             return "：请严格 1:1 还原[图" + imgIdx + "]的外观细节，真实自然地佩戴在[图1]模特对应身体部位且清晰可见，不可遗漏。";
@@ -2713,13 +2886,13 @@ public class OutfitRecommendationService {
         return "：请严格 1:1 还原[图" + imgIdx + "]的剪裁轮廓、裙摆/裤长、口袋与褶皱细节、色彩深浅与面料质感，真实自然地穿在[图1]模特对应部位上，不可简化关键细节。";
     }
 
-    private String buildOverflowTextPromptLine(OutfitDto.PlanSlotVo slot, String itemName, String zhDesc) {
+    private String buildOverflowTextPromptLine(OutfitDto.PlanSlotVo slot, String subCategory, String itemName, String zhDesc) {
         String key = Objects.toString(slot.getSlotKey(), "").toLowerCase(Locale.ROOT);
         String label = Objects.toString(slot.getSlotLabel(), "单品");
         if ("bag".equals(key)) {
             return "- 补充" + label + "「" + itemName + "」（" + zhDesc + "）：请由[图1]模特在身侧自然手提或单肩/斜挎该样式的包袋，清晰入镜。";
         }
-        if (isLegwearItem(itemName, zhDesc)) {
+        if (isLegwearItem(key, subCategory, itemName, zhDesc)) {
             return "- 补充" + label + "「" + itemName + "」（" + zhDesc + "）：模特双腿必须完整穿着该样式的丝袜/长袜，严禁光腿出镜。";
         }
         if ("outerwear".equals(key)) {
@@ -2738,9 +2911,15 @@ public class OutfitRecommendationService {
         if (checkedGarments == null || checkedGarments.isEmpty()) {
             return Collections.emptyList();
         }
+        Map<String, Integer> slotCounts = new HashMap<>();
+        for (QcGarmentSpec spec : checkedGarments) {
+            if (spec != null && spec.slotKey() != null) {
+                slotCounts.merge(spec.slotKey(), 1, Integer::sum);
+            }
+        }
         Set<String> resolved = new LinkedHashSet<>();
         for (String raw : readStringArray(missingSlotsNode, 8)) {
-            String normalized = normalizeQcSlotKey(raw, checkedGarments);
+            String normalized = normalizeQcSlotKey(raw, checkedGarments, slotCounts);
             if (normalized != null) {
                 resolved.add(normalized);
             }
@@ -2759,7 +2938,7 @@ public class OutfitRecommendationService {
                 if (cleanClause.isEmpty() || !OMISSION_CLAUSE_PATTERN.matcher(cleanClause).matches()) {
                     continue;
                 }
-                String inferred = inferMissingSlotFromText(cleanClause, checkedGarments);
+                String inferred = inferMissingSlotFromText(cleanClause, checkedGarments, slotCounts);
                 if (inferred != null) {
                     resolved.add(inferred);
                 }
@@ -2768,75 +2947,110 @@ public class OutfitRecommendationService {
         return new ArrayList<>(resolved);
     }
 
-    private String normalizeQcSlotKey(String raw, List<QcGarmentSpec> checkedGarments) {
+    private String toExternalQcKey(QcGarmentSpec spec, Map<String, Integer> slotCounts) {
+        if (spec == null) return null;
+        if (slotCounts != null && slotCounts.getOrDefault(spec.slotKey(), 0) <= 1) {
+            return spec.slotKey();
+        }
+        return spec.pieceKey() != null ? spec.pieceKey() : spec.slotKey();
+    }
+
+    private String normalizeQcSlotKey(String raw, List<QcGarmentSpec> checkedGarments, Map<String, Integer> slotCounts) {
         if (raw == null || raw.isBlank() || checkedGarments == null) return null;
         String clean = raw.trim().toLowerCase(Locale.ROOT);
         for (QcGarmentSpec spec : checkedGarments) {
-            if (spec == null || spec.slotKey() == null) continue;
-            if (spec.slotKey().equalsIgnoreCase(clean) || spec.slotLabel().equalsIgnoreCase(clean)) {
-                return spec.slotKey();
+            if (spec == null) continue;
+            if (spec.pieceKey() != null && spec.pieceKey().equalsIgnoreCase(clean)) {
+                return toExternalQcKey(spec, slotCounts);
             }
         }
-        return inferMissingSlotFromText(raw, checkedGarments);
+        for (QcGarmentSpec spec : checkedGarments) {
+            if (spec == null || spec.slotKey() == null) continue;
+            if (spec.slotKey().equalsIgnoreCase(clean) || spec.slotLabel().equalsIgnoreCase(clean)) {
+                return toExternalQcKey(spec, slotCounts);
+            }
+        }
+        return inferMissingSlotFromText(raw, checkedGarments, slotCounts);
     }
 
-    private String inferMissingSlotFromText(String text, List<QcGarmentSpec> checkedGarments) {
+    private String inferMissingSlotFromText(String text, List<QcGarmentSpec> checkedGarments, Map<String, Integer> slotCounts) {
         if (text == null || text.isBlank() || checkedGarments == null) return null;
         String lower = text.trim().toLowerCase(Locale.ROOT);
-        if (lower.matches(".*(光腿|裸腿|腿部裸露|腿部落裸).*") || isLegwearItem(lower, "")) {
+        for (QcGarmentSpec spec : checkedGarments) {
+            if (spec != null && spec.name() != null && !spec.name().isBlank()
+                    && lower.contains(spec.name().toLowerCase(Locale.ROOT))) {
+                return toExternalQcKey(spec, slotCounts);
+            }
+        }
+        if (lower.matches(".*(光腿|裸腿|腿部裸露|腿部落裸).*") || LEGWEAR_PATTERN.matcher(lower).matches()) {
             for (QcGarmentSpec spec : checkedGarments) {
-                if (spec != null && isLegwearItem(spec.name(), spec.slotLabel())) {
-                    return spec.slotKey();
+                if (spec != null && isLegwearItem(spec.slotKey(), spec.subCategory(), spec.name(), "")) {
+                    return toExternalQcKey(spec, slotCounts);
+                }
+            }
+        }
+        if (lower.matches(".*(发饰|发夹|兔耳|发箍|头饰|帽子).*")) {
+            for (QcGarmentSpec spec : checkedGarments) {
+                if (spec != null && "accessory".equalsIgnoreCase(spec.slotKey())
+                        && (Objects.toString(spec.subCategory(), "") + Objects.toString(spec.name(), "")).matches(".*(发饰|发夹|兔耳|发箍|头饰|帽).*")) {
+                    return toExternalQcKey(spec, slotCounts);
+                }
+            }
+        }
+        if (lower.matches(".*(领结|领带|项链).*")) {
+            for (QcGarmentSpec spec : checkedGarments) {
+                if (spec != null && "accessory".equalsIgnoreCase(spec.slotKey())
+                        && (Objects.toString(spec.subCategory(), "") + Objects.toString(spec.name(), "")).matches(".*(领结|领带|项链|颈).*")) {
+                    return toExternalQcKey(spec, slotCounts);
                 }
             }
         }
         if (lower.matches(".*(包袋|手提包|单肩包|斜挎包|腋下包|托特包|背包|爱心包|马鞍包|水桶包|链条包|拎包|小包|包包|未背|未提).*")) {
             for (QcGarmentSpec spec : checkedGarments) {
                 if (spec != null && "bag".equalsIgnoreCase(spec.slotKey())) {
-                    return spec.slotKey();
+                    return toExternalQcKey(spec, slotCounts);
                 }
             }
         }
         if (lower.matches(".*(外套|开衫|大衣|风衣|西装).*")) {
             for (QcGarmentSpec spec : checkedGarments) {
                 if (spec != null && "outerwear".equalsIgnoreCase(spec.slotKey())) {
-                    return spec.slotKey();
+                    return toExternalQcKey(spec, slotCounts);
                 }
             }
         }
         if (lower.matches(".*(上衣|衬衫|毛衣|针织衫|t恤|内搭).*")) {
             for (QcGarmentSpec spec : checkedGarments) {
                 if (spec != null && "top".equalsIgnoreCase(spec.slotKey())) {
-                    return spec.slotKey();
+                    return toExternalQcKey(spec, slotCounts);
                 }
             }
         }
         if (lower.contains("连衣裙") || lower.contains("长裙") || lower.contains("吊带裙")) {
             for (QcGarmentSpec spec : checkedGarments) {
                 if (spec != null && "dress".equalsIgnoreCase(spec.slotKey())) {
-                    return spec.slotKey();
+                    return toExternalQcKey(spec, slotCounts);
                 }
             }
         }
         if (lower.matches(".*(下装|半身裙|短裙|百褶裙|长裤|牛仔裤|裤子).*")) {
             for (QcGarmentSpec spec : checkedGarments) {
                 if (spec != null && "bottom".equalsIgnoreCase(spec.slotKey())) {
-                    return spec.slotKey();
+                    return toExternalQcKey(spec, slotCounts);
                 }
             }
         }
         if (lower.matches(".*(鞋履|高跟鞋|单鞋|长靴|短靴|乐福鞋|运动鞋|靴子|鞋子).*")) {
             for (QcGarmentSpec spec : checkedGarments) {
                 if (spec != null && "shoes".equalsIgnoreCase(spec.slotKey())) {
-                    return spec.slotKey();
+                    return toExternalQcKey(spec, slotCounts);
                 }
             }
         }
         for (QcGarmentSpec spec : checkedGarments) {
             if (spec == null) continue;
-            if ((spec.slotLabel() != null && !spec.slotLabel().isBlank() && lower.contains(spec.slotLabel().toLowerCase(Locale.ROOT)))
-                    || (spec.name() != null && !spec.name().isBlank() && lower.contains(spec.name().toLowerCase(Locale.ROOT)))) {
-                return spec.slotKey();
+            if (spec.slotLabel() != null && !spec.slotLabel().isBlank() && lower.contains(spec.slotLabel().toLowerCase(Locale.ROOT))) {
+                return toExternalQcKey(spec, slotCounts);
             }
         }
         return null;
@@ -2847,12 +3061,14 @@ public class OutfitRecommendationService {
             return "";
         }
         List<String> parts = new ArrayList<>();
-        for (String slotKey : missingSlotKeys) {
+        for (String missingKey : missingSlotKeys) {
             for (QcGarmentSpec spec : checkedGarments) {
-                if (spec != null && Objects.equals(spec.slotKey(), slotKey)) {
-                    if (isLegwearItem(spec.name(), spec.slotLabel())) {
+                if (spec == null) continue;
+                boolean matched = Objects.equals(spec.pieceKey(), missingKey) || Objects.equals(spec.slotKey(), missingKey);
+                if (matched) {
+                    if (isLegwearItem(spec.slotKey(), spec.subCategory(), spec.name(), "")) {
                         parts.add("上一版双腿裸露遗漏了" + spec.slotLabel() + "「" + spec.name() + "」，本次必须在[图1]模特双腿上完整穿着该「" + spec.name() + "」，严禁光腿/裸腿出镜");
-                    } else if ("bag".equalsIgnoreCase(slotKey)) {
+                    } else if ("bag".equalsIgnoreCase(spec.slotKey())) {
                         parts.add("上一版遗漏了「" + spec.name() + "」，本次必须让[图1]模特手提或斜挎该包袋清晰入镜");
                     } else {
                         parts.add("上一版遗漏了" + spec.slotLabel() + "「" + spec.name() + "」，本次必须完整穿戴呈现");
@@ -2876,11 +3092,40 @@ public class OutfitRecommendationService {
                                                               int temp,
                                                               String userQuery,
                                                               int maxCount) {
+        return selectDiverseContactSheetItems(scored, anchor, temp, userQuery, Collections.emptySet(), maxCount);
+    }
+
+    private List<WardrobeItem> selectDiverseContactSheetItems(List<ScoredItem> scored,
+                                                              WardrobeItem anchor,
+                                                              int temp,
+                                                              String userQuery,
+                                                              Set<Long> excludeSet,
+                                                              int maxCount) {
         List<WardrobeItem> selected = new ArrayList<>();
         Set<Long> seenIds = new LinkedHashSet<>();
+        Set<Long> safeExclude = excludeSet != null ? excludeSet : Collections.emptySet();
         if (anchor != null && anchor.getId() != null && seenIds.add(anchor.getId())) {
             selected.add(anchor);
         }
+
+        // Reserve up to 3 tiles for newly added items (<= 14 days) across distinct categories so new uploads always appear in VLM Contact Sheet
+        LocalDateTime recentCutoff = LocalDateTime.now().minusDays(14);
+        Set<String> newCats = new LinkedHashSet<>();
+        int addedNew = 0;
+        for (ScoredItem si : scored) {
+            if (selected.size() >= maxCount || addedNew >= 3) break;
+            WardrobeItem w = si.item;
+            if (w.getId() == null || seenIds.contains(w.getId()) || safeExclude.contains(w.getId())) continue;
+            if (si.score >= 0.40 && w.getCreatedAt() != null && w.getCreatedAt().isAfter(recentCutoff)) {
+                String effCat = isOnePieceEntity(w) ? "dress" : Objects.toString(w.getCategory(), "top");
+                if (newCats.add(effCat)) {
+                    selected.add(w);
+                    seenIds.add(w.getId());
+                    addedNew++;
+                }
+            }
+        }
+
         boolean wantsAcc = userQuery != null && userQuery.matches(".*(丝袜|黑丝|渔网|过膝袜|堆堆袜|配饰|项链|耳环|耳饰|墨镜|帽|围巾).*");
         Map<String, Integer> quotas = new LinkedHashMap<>();
         quotas.put("top", 2);
@@ -2888,24 +3133,33 @@ public class OutfitRecommendationService {
         quotas.put("bottom", 2);
         quotas.put("shoes", 2);
         quotas.put("outerwear", 1);
-        quotas.put("bag", 2);
+        quotas.put("bag", 1);
         quotas.put("accessory", wantsAcc ? 2 : 1);
 
         for (Map.Entry<String, Integer> entry : quotas.entrySet()) {
             String cat = entry.getKey();
             int need = entry.getValue();
             int have = (int) selected.stream()
-                    .filter(w -> cat.equalsIgnoreCase(w.getCategory()))
+                    .filter(w -> cat.equalsIgnoreCase(isOnePieceEntity(w) ? "dress" : w.getCategory()))
                     .count();
             for (ScoredItem si : scored) {
                 if (selected.size() >= maxCount || have >= need) break;
                 WardrobeItem w = si.item;
-                if (w.getId() == null || seenIds.contains(w.getId())) continue;
-                if (cat.equalsIgnoreCase(w.getCategory())) {
+                if (w.getId() == null || seenIds.contains(w.getId()) || safeExclude.contains(w.getId())) continue;
+                String effCat = isOnePieceEntity(w) ? "dress" : w.getCategory();
+                if (cat.equalsIgnoreCase(effCat)) {
                     selected.add(w);
                     seenIds.add(w.getId());
                     have++;
                 }
+            }
+        }
+        // Backfill non-excluded items first, then remaining items
+        for (ScoredItem si : scored) {
+            if (selected.size() >= maxCount) break;
+            WardrobeItem w = si.item;
+            if (w.getId() != null && !safeExclude.contains(w.getId()) && seenIds.add(w.getId())) {
+                selected.add(w);
             }
         }
         for (ScoredItem si : scored) {
@@ -3182,12 +3436,14 @@ public class OutfitRecommendationService {
     private String buildFallbackZhSummary(OutfitDto.PlanSlotVo slot) {
         WardrobeDto.ItemVo item = slot.getItem();
         String color = Objects.toString(item.getColor(), "").trim();
+        String subCat = Objects.toString(item.getSubCategory(), "").trim();
         String material = Objects.toString(item.getMaterial(), "").trim();
         String tags = item.getStyleTags() != null && !item.getStyleTags().isEmpty()
                 ? String.join(" · ", item.getStyleTags().subList(0, Math.min(2, item.getStyleTags().size())))
                 : "";
         List<String> parts = new ArrayList<>();
         if (!color.isBlank()) parts.add(color + "色调");
+        if (!subCat.isBlank()) parts.add(subCat);
         if (!material.isBlank()) parts.add(material + "质感");
         if (!tags.isBlank()) parts.add(tags);
         if (parts.isEmpty()) {
@@ -3627,8 +3883,20 @@ public class OutfitRecommendationService {
 
     private void pickDynamicOutfitSlots(List<ScoredItem> scored, Map<String, WardrobeItem> chosen,
                                         int temp, String userQuery, List<StyleCluster> activeClusters) {
-        ScoredItem bestDress = pickBestScoredCandidate(scored, "dress", activeClusters, Collections.emptySet());
-        ScoredItem bestTop = pickBestScoredCandidate(scored, "top", activeClusters, Collections.emptySet());
+        pickDynamicOutfitSlots(scored, chosen, temp, userQuery, activeClusters, Collections.emptySet());
+    }
+
+    private void pickDynamicOutfitSlots(List<ScoredItem> scored, Map<String, WardrobeItem> chosen,
+                                        int temp, String userQuery, List<StyleCluster> activeClusters, Set<Long> excludeSet) {
+        Set<Long> safeExclude = excludeSet != null ? excludeSet : Collections.emptySet();
+        ScoredItem bestDress = pickBestScoredCandidate(scored, "dress", activeClusters, safeExclude);
+        if (bestDress == null && !safeExclude.isEmpty()) {
+            bestDress = pickBestScoredCandidate(scored, "dress", activeClusters, Collections.emptySet());
+        }
+        ScoredItem bestTop = pickBestScoredCandidate(scored, "top", activeClusters, safeExclude);
+        if (bestTop == null && !safeExclude.isEmpty()) {
+            bestTop = pickBestScoredCandidate(scored, "top", activeClusters, Collections.emptySet());
+        }
         boolean preferDress = bestDress != null && (bestTop == null || bestDress.score >= bestTop.score);
 
         if (preferDress) {
@@ -3637,16 +3905,16 @@ public class OutfitRecommendationService {
             if (bestTop != null) {
                 chosen.put("top", bestTop.item);
             }
-            pickHighestScoredForSlot(scored, chosen, "bottom", activeClusters, Collections.emptySet());
+            pickHighestScoredForSlot(scored, chosen, "bottom", activeClusters, safeExclude);
         }
 
         if (temp < 25) {
-            pickHighestScoredForSlot(scored, chosen, "outerwear", activeClusters, Collections.emptySet());
+            pickHighestScoredForSlot(scored, chosen, "outerwear", activeClusters, safeExclude);
         }
-        pickHighestScoredForSlot(scored, chosen, "shoes", activeClusters, Collections.emptySet());
-        pickHighestScoredForSlot(scored, chosen, "bag", activeClusters, Collections.emptySet());
+        pickHighestScoredForSlot(scored, chosen, "shoes", activeClusters, safeExclude);
+        pickHighestScoredForSlot(scored, chosen, "bag", activeClusters, safeExclude);
 
-        // Optional accessory: include if aligned with active style/query, skipping hosiery with long trousers unless asked
+        // Optional accessory: include aligned or top-scored compatible accessory (skip hosiery with long trousers unless asked)
         List<String> qTokens = extractQueryTokens(userQuery);
         String qLower = Objects.toString(userQuery, "").toLowerCase(Locale.ROOT);
         boolean wantsHosiery = qLower.contains("丝袜") || qLower.contains("黑丝") || qLower.contains("渔网")
@@ -3654,6 +3922,7 @@ public class OutfitRecommendationService {
         WardrobeItem pickedBottom = chosen.get("bottom");
         scored.stream()
                 .map(s -> s.item)
+                .filter(i -> !safeExclude.contains(i.getId()))
                 .filter(i -> "accessory".equalsIgnoreCase(i.getCategory()) && !isOnePieceEntity(i))
                 .filter(i -> countClusterNegativeHits(i, activeClusters) == 0)
                 .filter(i -> wantsHosiery || !isLongTrousers(pickedBottom) || !isHosieryEntity(i))
@@ -3664,7 +3933,10 @@ public class OutfitRecommendationService {
                         boolean tok = qTokens.stream().anyMatch(hay::contains);
                         return pos || tok;
                     }
-                    return qTokens.stream().anyMatch(buildItemSearchHaystack(i)::contains);
+                    if (!qTokens.isEmpty()) {
+                        return qTokens.stream().anyMatch(buildItemSearchHaystack(i)::contains);
+                    }
+                    return true;
                 })
                 .findFirst()
                 .ifPresent(it -> chosen.put("accessory", it));
@@ -3694,6 +3966,9 @@ public class OutfitRecommendationService {
             return;
         }
         ScoredItem best = pickBestScoredCandidate(scored, cat, activeClusters, excludeSet);
+        if (best == null && excludeSet != null && !excludeSet.isEmpty()) {
+            best = pickBestScoredCandidate(scored, cat, activeClusters, Collections.emptySet());
+        }
         if (best != null) {
             chosen.put(cat, best.item);
         }

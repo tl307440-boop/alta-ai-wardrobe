@@ -761,12 +761,13 @@ public class MultimodalLlmClient {
             return null;
         }
         String systemPrompt = """
-                你是资深高奢时装视觉总监。你将收到当前整套穿搭中每一件真实单品的图片（按用户提示中的 [图1]、[图2]... 顺序排列）及其名称品类。
-                请严格**基于图片中实际可见的服装细节**进行结构化视觉特征反推，禁止凭空编造图中不存在的图案、文字或款式，仅返回合法 JSON，禁止输出 Markdown 围栏：
+                你是资深高奢时装视觉总监。你将收到当前整套穿搭中每一件真实单品的图片（按用户提示中的 [图1]、[图2]... 顺序排列）及其 pieceKey、slotKey、品类、名称与颜色真值。
+                请严格**基于图片中实际可见的服装细节**进行结构化视觉特征反推，并**绝对服从传入单品的品类/子品类与主色调真值**，禁止擅自把红鞋看成黑鞋、把发饰写成丝袜或领结、禁止编造图中不存在的图案，仅返回合法 JSON，禁止输出 Markdown 围栏：
                 {
                   "overallPalette": "燕麦浅米与复古深靛蓝形成柔和冷暖对比，哑光尼龙搭配重磅纯棉层次感清晰",
                   "items": [
                     {
+                      "pieceKey": "outerwear#12",
                       "slotKey": "outerwear",
                       "zhSummary": "立领落肩短款夹克 · 哑光浅燕麦色防风面料 · 金属拉链与斜插袋设计",
                       "enPrompt": "cropped drop-shoulder jacket in matte light oatmeal beige technical fabric with stand collar, concealed front zip, and angled welt pockets"
@@ -774,10 +775,11 @@ public class MultimodalLlmClient {
                   ]
                 }
                 要求：
-                1. items 数组必须覆盖传入列表里的每一件单品并严格保留对应的 slotKey；
-                2. zhSummary 用 14~32 字中文精确概括该单品图上的真实廓形、领型、材质肌理、扣饰/口袋与真实色偏；
-                3. enPrompt 用 18~36 个英文单词精准描述图中这件衣服的真实版型、领口、袖型、衣长/裤长、面料纹理、五金/扣子与色彩深浅，专用于高还原度生图模型提示词；
-                4. overallPalette 用 16~34 字中文总结整套单品的色彩与材质协同度。
+                1. items 数组必须按顺序覆盖传入列表里的每一件单品，并**原封不动保留对应的 pieceKey 与 slotKey**（多件配饰会共用 slotKey="accessory"，必须靠不同的 pieceKey 严格区分，严禁混淆合并）；
+                2. 每件单品的品类与主色调必须与传入的真值一致，如果单品名称/子品类标注了“发饰/耳饰/领结/丝袜/红色”，zhSummary 和 enPrompt 必须严格围绕该品类与该色系描述其材质纹理与细节；
+                3. zhSummary 用 14~32 字中文精确概括该单品图上的真实廓形、领型、材质肌理与扣饰细节；
+                4. enPrompt 用 18~36 个英文单词精准描述图中这件单品的真实版型、领口、袖型、衣长/裤长、面料纹理与色系，专用于高还原度生图模型提示词；
+                5. overallPalette 用 16~34 字中文总结整套单品的色彩与材质协同度。
                 """;
         String userText = "请按图片顺序逐件提取以下穿搭单品的真实视觉细节：\n" + slotsMetadataText;
         return callVisionForJson(creds, systemPrompt, userText, garmentImageDataUris);
@@ -931,8 +933,8 @@ public class MultimodalLlmClient {
                 3. 全身构图自然完整（无异常截头/截脚或服饰融合穿帮）；
                 4. 画面干净无乱码文字、拼贴边框或水印。
                 判定要求：
-                - missingSlots：填写成图中**完全未能穿上或未能呈现**的单品槽位英文键（从 checklist 中给出的 slotKey 选取，如 "accessory"、"bag"、"outerwear"、"top"、"dress"、"bottom"、"shoes"；若全部穿在身上则返回 []）；仅细节轻微偏差但已穿着时不要列入 missingSlots。
-                - 只要 missingSlots 非空，或存在单品穿错、颜色严重偏差、擅改款式、畸形或人脸严重漂移，**必须令 passed=false**（即使主衣还原较好也不可判 passed=true）；存在严重错漏时 score < 72，并在 issues 列出具体问题、在 correctionHint 给出简明重画修正指令（中文 15~55 字）。
+                - missingSlots：填写成图中**完全未能穿上或未能呈现**的单品唯一键（优先使用 checklist 中每项给出的 pieceKey，如 "accessory#88"、"top#12"，也可写 slotKey；若全部穿在身上则返回 []）；多件配饰（如发饰、领结、丝袜）请逐一分开核查；仅细节轻微偏差但已穿着时不要列入 missingSlots。
+                - 只要 missingSlots 非空，或存在单品穿错、颜色严重偏差、擅改款式、畸形或人脸严重漂移，**必须令 passed=false**（即使主衣还原较好也不可判 passed=true）；存在严重错漏时 score < 72，并在 issues 列出具体问题、在 correctionHint 给出简明重画修正指令（中文 15~55 字，注意只列出真正需要保留但缺失的配件或改错的颜色，严禁写出“移除清单内原本必穿的丝袜/上衣”等矛盾指令）。
                 """;
         return callVisionForJson(creds, systemPrompt, checklistText, imageDataUris);
     }

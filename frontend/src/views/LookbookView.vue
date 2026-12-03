@@ -289,15 +289,31 @@ async function generateWeatherLook() {
   try {
     await lookbookStore.generateRecommendation({
       triggerType: 'daily_weather',
+      sceneTag: lookbookStore.weatherMood || undefined,
       anchorItemId: null,
     });
     const w = wardrobeStore.activeWeather;
-    toast.show(`已按「${w.city} ${w.condition} ${w.temp}°C」生成今日穿搭`);
+    const moodNote = lookbookStore.weatherMood ? ` · ${lookbookStore.weatherMood}` : '';
+    toast.show(`已按「${w.city} ${w.condition} ${w.temp}°C${moodNote}」生成今日穿搭`);
   } catch (e: any) {
     toast.show(e?.message || '按天气生成搭配失败');
   } finally {
     activeTriggerBusy.value = null;
   }
+}
+
+const WEATHER_MOOD_OPTIONS = [
+  { value: '', label: '全部风格' },
+  { value: '纯欲辣妹', label: '纯欲辣妹' },
+  { value: '温柔约会', label: '温柔约会' },
+  { value: '甜酷暗黑', label: '甜酷暗黑' },
+  { value: '利落通勤', label: '利落通勤' },
+] as const;
+
+function selectWeatherMood(mood: string) {
+  if (lookbookStore.loading) return;
+  lookbookStore.weatherMood = mood;
+  lookbookStore.recentDrawnItemIds = [];
 }
 
 async function generateNLLook() {
@@ -572,53 +588,74 @@ async function handleRecordToday() {
         </button>
       </div>
 
-      <!-- Mode 1: Weather Confirmation Strip (User picks real/simulated weather, then explicitly generates) -->
-      <div v-if="lookbookStore.triggerMode === 'weather'" class="pt-2.5 border-t border-black/[0.06] flex flex-wrap items-center justify-between gap-2.5">
-        <div class="flex flex-wrap items-center gap-1.5 text-[12px]">
-          <span class="text-[#666666] mr-0.5">当前选用天气</span>
+      <!-- Mode 1: Weather Confirmation Strip (User picks real/simulated weather + style mood, then explicitly generates) -->
+      <div v-if="lookbookStore.triggerMode === 'weather'" class="pt-2.5 border-t border-black/[0.06] space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2.5">
+          <div class="flex flex-wrap items-center gap-1.5 text-[12px]">
+            <span class="text-[#666666] mr-0.5">当前选用天气</span>
+            <button
+              type="button"
+              @click="selectLiveWeather"
+              :disabled="lookbookStore.loading || weatherBusyKey !== null"
+              class="px-3 py-1 rounded-full font-medium border transition inline-flex items-center gap-1.5 disabled:opacity-55 disabled:cursor-not-allowed"
+              :class="
+                wardrobeStore.usingLiveWeather
+                  ? 'bg-black border-black text-white'
+                  : 'bg-[#FAFAFA] border-black/[0.08] text-[#333333] hover:border-black/30'
+              "
+            >
+              <AppIcon v-if="weatherBusyKey === 'live'" name="loader" :size="12" class="animate-spin" />
+              <span v-else class="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              {{ wardrobeStore.liveWeather.city }} 实时 {{ wardrobeStore.liveWeather.condition }} {{ wardrobeStore.liveWeather.temp }}°C
+            </button>
+            <button
+              v-for="(w, idx) in WEATHER_PRESETS"
+              :key="w.id"
+              type="button"
+              @click="selectWeatherPreset(idx)"
+              :disabled="lookbookStore.loading || weatherBusyKey !== null"
+              class="px-2.5 py-1 rounded-full font-medium border transition inline-flex items-center gap-1 disabled:opacity-55 disabled:cursor-not-allowed"
+              :class="
+                !wardrobeStore.usingLiveWeather && wardrobeStore.weatherPresetIdx === idx
+                  ? 'bg-black border-black text-white'
+                  : 'bg-[#FAFAFA] border-black/[0.08] text-[#555555] hover:border-black/30'
+              "
+            >
+              <AppIcon :name="w.icon" :size="12" />
+              {{ w.label }} <span class="font-mono">{{ w.temp }}°C</span>
+            </button>
+          </div>
+
           <button
             type="button"
-            @click="selectLiveWeather"
-            :disabled="lookbookStore.loading || weatherBusyKey !== null"
-            class="px-3 py-1 rounded-full font-medium border transition inline-flex items-center gap-1.5 disabled:opacity-55 disabled:cursor-not-allowed"
-            :class="
-              wardrobeStore.usingLiveWeather
-                ? 'bg-black border-black text-white'
-                : 'bg-[#FAFAFA] border-black/[0.08] text-[#333333] hover:border-black/30'
-            "
+            @click="generateWeatherLook"
+            :disabled="lookbookStore.loading"
+            class="px-5 py-2 rounded-full bg-black hover:bg-[#262626] text-white text-[12.5px] font-medium transition shrink-0 inline-flex items-center justify-center gap-1.5 disabled:opacity-55 disabled:cursor-not-allowed"
           >
-            <AppIcon v-if="weatherBusyKey === 'live'" name="loader" :size="12" class="animate-spin" />
-            <span v-else class="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            {{ wardrobeStore.liveWeather.city }} 实时 {{ wardrobeStore.liveWeather.condition }} {{ wardrobeStore.liveWeather.temp }}°C
-          </button>
-          <button
-            v-for="(w, idx) in WEATHER_PRESETS"
-            :key="w.id"
-            type="button"
-            @click="selectWeatherPreset(idx)"
-            :disabled="lookbookStore.loading || weatherBusyKey !== null"
-            class="px-2.5 py-1 rounded-full font-medium border transition inline-flex items-center gap-1 disabled:opacity-55 disabled:cursor-not-allowed"
-            :class="
-              !wardrobeStore.usingLiveWeather && wardrobeStore.weatherPresetIdx === idx
-                ? 'bg-black border-black text-white'
-                : 'bg-[#FAFAFA] border-black/[0.08] text-[#555555] hover:border-black/30'
-            "
-          >
-            <AppIcon :name="w.icon" :size="12" />
-            {{ w.label }} <span class="font-mono">{{ w.temp }}°C</span>
+            <AppIcon v-if="activeTriggerBusy === 'weather'" name="loader" :size="13" class="animate-spin" />
+            <AppIcon v-else name="sparkles" :size="13" />
+            {{ activeTriggerBusy === 'weather' ? '生成中…' : '按此天气生成搭配' }}
           </button>
         </div>
 
-        <button
-          type="button"
-          @click="generateWeatherLook"
-          :disabled="lookbookStore.loading"
-          class="px-5 py-2 rounded-full bg-black hover:bg-[#262626] text-white text-[12.5px] font-medium transition shrink-0 inline-flex items-center justify-center gap-1.5 disabled:opacity-55 disabled:cursor-not-allowed"
-        >
-          <AppIcon v-if="activeTriggerBusy === 'weather'" name="loader" :size="13" class="animate-spin" />
-          <AppIcon v-else name="sparkles" :size="13" />
-          {{ activeTriggerBusy === 'weather' ? '生成中…' : '按此天气生成搭配' }}
-        </button>
+        <div class="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+          <span class="text-[#666666] mr-0.5">风格氛围</span>
+          <button
+            v-for="m in WEATHER_MOOD_OPTIONS"
+            :key="m.label"
+            type="button"
+            @click="selectWeatherMood(m.value)"
+            :disabled="lookbookStore.loading"
+            class="px-2.5 py-0.5 rounded-full border transition disabled:opacity-55"
+            :class="
+              lookbookStore.weatherMood === m.value
+                ? 'bg-black border-black text-white font-medium'
+                : 'bg-[#F5F5F5] border-transparent text-[#555555] hover:border-black/20 hover:text-black'
+            "
+          >
+            {{ m.label }}
+          </button>
+        </div>
       </div>
 
       <!-- Mode 2: Natural Language Input (Only shown when selected) -->

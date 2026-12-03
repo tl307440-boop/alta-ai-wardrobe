@@ -17,6 +17,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
@@ -26,10 +27,13 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+
+import com.sun.net.httpserver.HttpServer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -406,5 +410,68 @@ class RemixVaultThumbCoverSyncTest {
         int countAfterPromote = objectMapper.readTree(afterPromoteList.getResponse().getContentAsString(StandardCharsets.UTF_8))
                 .path("data").size();
         assertThat(countAfterPromote).isEqualTo(initialCount + 1);
+    }
+
+    @Test
+    void testOnDemandThumbnailInternalWebFallbackForDockerStaticAssets() throws Exception {
+        BufferedImage alphaImg = new BufferedImage(800, 800, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g2 = alphaImg.createGraphics();
+        g2.setColor(new Color(20, 20, 20, 255));
+        g2.fillOval(180, 180, 440, 440);
+        g2.dispose();
+        ByteArrayOutputStream alphaOut = new ByteArrayOutputStream();
+        ImageIO.write(alphaImg, "png", alphaOut);
+        byte[] pngBytes = alphaOut.toByteArray();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/alta/pieces/docker-fallback-test.png", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "image/png");
+            exchange.sendResponseHeaders(200, pngBytes.length);
+            exchange.getResponseBody().write(pngBytes);
+            exchange.close();
+        });
+        server.createContext("/community/spa-fallback-missing.png", exchange -> {
+            byte[] html = "<!DOCTYPE html><html><body>SPA fallback</body></html>".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "text/html");
+            exchange.sendResponseHeaders(200, html.length);
+            exchange.getResponseBody().write(html);
+            exchange.close();
+        });
+        server.createContext("/", exchange -> {
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        server.start();
+
+        Object prevBase = ReflectionTestUtils.getField(storageService, "internalWebBaseUrl");
+        try {
+            ReflectionTestUtils.setField(storageService, "internalWebBaseUrl", "http://127.0.0.1:" + server.getAddress().getPort());
+
+            MvcResult okRes = mockMvc.perform(get("/api/media/thumb")
+                            .param("path", "/alta/pieces/docker-fallback-test.png")
+                            .param("w", "360")
+                            .param("q", "78"))
+                    .andExpect(status().isOk())
+                    .andExpect(content().contentType(MediaType.IMAGE_PNG))
+                    .andReturn();
+            BufferedImage decoded = ImageIO.read(new ByteArrayInputStream(okRes.getResponse().getContentAsByteArray()));
+            assertThat(decoded).isNotNull();
+            assertThat(decoded.getWidth()).isEqualTo(360);
+            assertThat((decoded.getRGB(5, 5) >>> 24) & 0xFF).isLessThan(10);
+
+            // HTML 200 SPA fallback must be rejected as 404, never cached as an image
+            mockMvc.perform(get("/api/media/thumb")
+                            .param("path", "/community/spa-fallback-missing.png")
+                            .param("w", "360"))
+                    .andExpect(status().isNotFound());
+
+            mockMvc.perform(get("/api/media/thumb")
+                            .param("path", "/alta/pieces/truly-missing.png")
+                            .param("w", "360"))
+                    .andExpect(status().isNotFound());
+        } finally {
+            ReflectionTestUtils.setField(storageService, "internalWebBaseUrl", prevBase);
+            server.stop(0);
+        }
     }
 }

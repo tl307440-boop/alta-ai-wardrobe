@@ -17,11 +17,13 @@ const props = withDefaults(
 );
 
 const imgFailed = ref(false);
+const thumbFailed = ref(false);
 
 watch(
   () => props.imageUrl,
   () => {
     imgFailed.value = false;
+    thumbFailed.value = false;
   }
 );
 
@@ -40,8 +42,18 @@ const useRealImage = computed(() => {
 
 const displaySrc = computed(() => {
   if (!props.imageUrl) return '';
-  return props.thumbWidth ? getThumbUrl(props.imageUrl, props.thumbWidth) : props.imageUrl;
+  return props.thumbWidth && !thumbFailed.value
+    ? getThumbUrl(props.imageUrl, props.thumbWidth)
+    : props.imageUrl;
 });
+
+function handleImgError() {
+  if (props.thumbWidth && !thumbFailed.value && props.imageUrl && displaySrc.value !== props.imageUrl) {
+    thumbFailed.value = true;
+    return;
+  }
+  imgFailed.value = true;
+}
 </script>
 
 <template>
@@ -52,7 +64,7 @@ const displaySrc = computed(() => {
     loading="lazy"
     decoding="async"
     class="w-full h-full object-contain rounded-xl drop-shadow-sm select-none"
-    @error="imgFailed = true"
+    @error="handleImgError"
   />
   <GarmentSvg
     v-else
