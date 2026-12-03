@@ -515,13 +515,14 @@ public class MultimodalLlmClient {
     public JsonNode analyzeStreetInspiration(AiConfigService.ResolvedAiCredentials creds, String imageDataUri,
                                              String userQuery, String budgetStr) {
         String systemPrompt = """
-                你是专业时尚穿搭拆解专家。请识别全身街拍/穿搭灵感图中的 3~5 件核心单品（外套、上衣、连衣裙、下装、鞋履、包袋、配饰），仅返回合法 JSON，禁止输出 Markdown 围栏或多余文字：
+                你是专业时尚穿搭拆解专家。请识别全身街拍/穿搭灵感图中的 3~6 件清晰可见的单品（外套、上衣、连衣裙、下装、鞋履、包袋、丝袜袜饰及耳环/发饰/项链等配饰），仅返回合法 JSON，禁止输出 Markdown 围栏或多余文字：
                 {
                   "overallStyle": "韩系松弛通勤",
                   "detectedItems": [
                     {
                       "slotLabel": "外套",
                       "category": "outerwear",
+                      "subCategory": "短款开衫",
                       "name": "米色双排扣短款风衣",
                       "color": "燕麦",
                       "colorHex": "#DFD3C3",
@@ -533,7 +534,12 @@ public class MultimodalLlmClient {
                     }
                   ]
                 }
-                category 仅允许 outerwear / top / dress / bottom / shoes / bag / accessory；posX 和 posY 为 15~85 的百分比定位坐标；bbox 为 [x, y, w, h] 归一化边界框（0..1，可准确框出单品便于裁剪搜图）。
+                强分类与颜色规则（必须严格遵守）：
+                1. category 仅允许 outerwear / top / dress / bottom / shoes / bag / accessory；
+                2. 丝袜、黑丝、白丝、过膝袜、长筒袜、堆堆袜、渔网袜等任何袜类单品**必须**归类为 category="accessory"、slotLabel="袜饰"、subCategory="丝袜/过膝袜"，绝不可归类为 bottom（下装）！
+                3. 耳环/耳钉（subCategory="耳环/耳饰"）、发夹/发卡/发箍（subCategory="发饰/发夹"）、项链（subCategory="项链/颈饰"）、手链/手镯（subCategory="手链/手镯"）、戒指（subCategory="戒指"）、帽子（subCategory="帽子"）、围巾（subCategory="围巾/丝巾"）、墨镜（subCategory="眼镜/墨镜"）、腰带（subCategory="腰带"）统一归类为 category="accessory" 并填写真实精准的 subCategory；
+                4. 颜色必须忠实图片像素的真实颜色（如薄荷绿、浅绿、淡粉、酒红、深蓝、炭黑、米白等），禁止张冠李戴；
+                5. posX 和 posY 为 15~85 的百分比定位坐标；bbox 为 [x, y, w, h] 归一化边界框（0..1，需紧致框出目标单品本身）。
                 """;
         String userText = "用户需求：" + (userQuery != null && !userQuery.isBlank() ? userQuery : "拆解全身搭配单品")
                 + "；单品预算上限：" + budgetStr + "元。请拆解图中单品并返回 JSON。";
@@ -675,6 +681,75 @@ public class MultimodalLlmClient {
         return callVisionCurationFast(creds, systemPrompt, stylistUserPrompt, contactSheetDataUri);
     }
 
+    public JsonNode curateRestyleWithVision(AiConfigService.ResolvedAiCredentials creds,
+                                            String stylistUserPrompt,
+                                            String inspirationImageDataUri,
+                                            String contactSheetDataUri) {
+        String systemPrompt = """
+                你是高级杂志风私人多模态 AI 复刻造型师。你将收到：
+                - [图1]：目标灵感穿搭原图（必须严格参照图1的色彩基调、上下装轮廓、鞋履与袜饰/配饰氛围进行 1:1 个人衣橱复刻）；
+                - [图2]（若有）：用户真实衣橱候选单品的视觉联络表（#1..#N）。
+                请务必对照[图1]的真实穿着效果，从候选衣橱中挑出色彩、版型、风格最接近的一套，仅返回合法 JSON，禁止输出 Markdown 围栏或多余说明：
+                {
+                  "themeTitle": "灵感复刻 · 标题（8~16字）",
+                  "selectedItemIds": [2, 4, 7, 9],
+                  "missingItems": [
+                    {
+                      "category": "accessory",
+                      "name": "薄荷绿过膝丝袜",
+                      "color": "薄荷绿",
+                      "colorHex": "#7FD8BE",
+                      "keywords": "薄荷绿 过膝袜 丝袜",
+                      "reason": "个人衣橱暂缺相近薄荷绿袜饰，建议补全以高度还原原图亮点"
+                    }
+                  ],
+                  "aiReasoning": "逐件对比[图1]灵感图与所选衣橱单品的色系/版型还原点，并诚实说明暂缺单品（65~115字中文）",
+                  "matchScore": 95.0
+                }
+                复刻硬性规则：
+                1. selectedItemIds 只能从候选衣橱真实 id 挑选，每品类最多 1 件；dress（one_piece_dress=true）与 top、bottom 严格互斥；
+                2. 严格还原[图1]的颜色与单品结构（例如[图1]是黑色上衣+深色短裙+黑色高跟+亮色袜饰，就必须优先选黑色上衣/深色下装/黑色高跟鞋），严禁偷懒漂移成米白/卡其普通日常通勤装；
+                3. 若[图1]中某个标志性单品（如薄荷绿过膝袜、特定色系短裙或特殊配饰）在用户衣橱里完全没有相近替代品，宁可将其写入 missingItems 建议补全，也不要拿风马牛不相及的衣服强行硬凑（例如绝不可用长裤充当丝袜或用耳环充当袜子）。
+                """;
+        List<String> imgs = new ArrayList<>();
+        if (inspirationImageDataUri != null && !inspirationImageDataUri.isBlank()) imgs.add(inspirationImageDataUri);
+        if (contactSheetDataUri != null && !contactSheetDataUri.isBlank()) imgs.add(contactSheetDataUri);
+        return callVisionCurationFastMulti(creds, systemPrompt, stylistUserPrompt, imgs, 25_000L);
+    }
+
+    public JsonNode curateRestyleBatchWithVision(AiConfigService.ResolvedAiCredentials creds,
+                                                 String stylistUserPrompt,
+                                                 String inspirationImageDataUri,
+                                                 String contactSheetDataUri,
+                                                 int count) {
+        int safeCount = Math.max(1, Math.min(3, count));
+        String systemPrompt = """
+                你是高级杂志风私人多模态 AI 复刻造型师。你将收到：
+                - [图1]：目标灵感穿搭原图；
+                - [图2]（若有）：用户真实衣橱候选单品的视觉联络表（#1..#N）。
+                请严格以[图1]的色彩、廓形、露肤度与风格氛围为基准，从用户衣橱中构思 %d 套按相似度从高到低排列的复刻方案（第1套力求 1:1 最高还原度，后续方案可提供微调平替），仅返回合法 JSON，禁止输出 Markdown 围栏或多余说明：
+                {
+                  "plans": [
+                    {
+                      "themeTitle": "灵感复刻 · 标题",
+                      "selectedItemIds": [2, 4, 7, 9],
+                      "missingItems": [],
+                      "aiReasoning": "对照[图1]说明本套还原度亮点及缺失单品提示（60~105字中文）",
+                      "matchScore": 95.0
+                    }
+                  ]
+                }
+                严格规则：
+                1. plans 数组返回 %d 套围绕[图1]的复刻搭配，第 1 套必须最贴近[图1]原色系与版型；
+                2. selectedItemIds 只能从真实 id 挑选，每品类最多 1 件；dress 与 top、bottom 严格互斥；
+                3. 严禁漂移成无关的米白/卡其基础通勤风；衣橱确实没有的标志性单品请放入 missingItems。
+                """.formatted(safeCount, safeCount);
+        List<String> imgs = new ArrayList<>();
+        if (inspirationImageDataUri != null && !inspirationImageDataUri.isBlank()) imgs.add(inspirationImageDataUri);
+        if (contactSheetDataUri != null && !contactSheetDataUri.isBlank()) imgs.add(contactSheetDataUri);
+        return callVisionCurationFastMulti(creds, systemPrompt, stylistUserPrompt, imgs, 25_000L);
+    }
+
     /**
      * Visual reverse captioning for Try-On Grounding: inspects all real garment cutouts/photos together
      * so downstream image generation receives exact collar, cut, fabric, hardware, and shade details.
@@ -727,6 +802,16 @@ public class MultimodalLlmClient {
                                                          String categoryLabel,
                                                          String color,
                                                          boolean isCleanCutout) {
+        return describeGarmentForFlatLay(creds, targetImageDataUri, name, categoryLabel, null, color, isCleanCutout);
+    }
+
+    public FlatLayVisualAnchor describeGarmentForFlatLay(AiConfigService.ResolvedAiCredentials creds,
+                                                         String targetImageDataUri,
+                                                         String name,
+                                                         String categoryLabel,
+                                                         String subCategory,
+                                                         String color,
+                                                         boolean isCleanCutout) {
         if (creds == null || !creds.visionActive()
                 || creds.visionModel() == null || creds.visionModel().isBlank()
                 || targetImageDataUri == null || targetImageDataUri.isBlank()) {
@@ -742,15 +827,16 @@ public class MultimodalLlmClient {
                   "mustExclude": "禁止改成圆领、禁止增加正中竖缝或压褶、禁止出现项链、包袋、人体皮肤或背景杂物"
                 }
                 规则：
-                1. 必须精确描述领型（一字肩/露肩/V领/圆领/方领/翻领/吊带/无领）、袖型、衣长/裙长/裤型、前片是否光滑无中缝或有无门襟纽扣拉链；若是包袋/鞋靴/首饰则精确描述包型、肩带、流苏、五金扣饰或珠串材质；
+                1. 必须精确描述领型（一字肩/露肩/V领/圆领/方领/翻领/吊带/无领）、袖型、衣长/裙长/裤型、前片是否光滑无中缝或有无门襟纽扣拉链；若是丝袜/过膝袜则描述袜筒长度、薄透度、袜口花边；若是包袋/鞋靴/耳环/发饰/项链则精确描述包型、五金扣饰、珍珠、蝴蝶结或珠串材质；
                 2. 严格忠实原图色彩深浅与纯色/印花/格纹/条纹状态，不要脑补图案；
-                3. mustExclude 明确指出必须剔除或严禁脑补的元素（如相邻衣物、项链、人像皮肤、错误的领型或多余缝线）。
+                3. mustExclude 明确指出必须剔除或严禁脑补的元素（如相邻衣物、项链、人像皮肤、头发、错误的品类结构或多余缝线）。
                 """;
         StringBuilder userText = new StringBuilder();
         userText.append(isCleanCutout
                 ? "这是一张已经抠出的单品本体图。"
                 : "这是一张包含目标单品的局部裁切图，请只聚焦于目标单品本身，忽略周围皮肤、背景及其他衣物。");
         userText.append("目标品类：").append(categoryLabel != null ? categoryLabel : "服装");
+        if (subCategory != null && !subCategory.isBlank()) userText.append("（细分子类：").append(subCategory).append("）");
         if (name != null && !name.isBlank()) userText.append("，识别名：").append(name);
         if (color != null && !color.isBlank()) userText.append("，参考色系：").append(color);
         userText.append("。请输出严格 JSON 视觉锚定描述。");
@@ -1502,6 +1588,17 @@ public class MultimodalLlmClient {
                                             String systemPrompt,
                                             String userText,
                                             String contactSheetDataUri) {
+        List<String> uris = (contactSheetDataUri != null && !contactSheetDataUri.isBlank())
+                ? List.of(contactSheetDataUri)
+                : Collections.emptyList();
+        return callVisionCurationFastMulti(creds, systemPrompt, userText, uris, visionCurationTimeoutMs);
+    }
+
+    private JsonNode callVisionCurationFastMulti(AiConfigService.ResolvedAiCredentials creds,
+                                                 String systemPrompt,
+                                                 String userText,
+                                                 List<String> imageDataUris,
+                                                 long timeoutMs) {
         String visionBaseUrl = (creds.visionBaseUrl() != null && !creds.visionBaseUrl().isBlank())
                 ? creds.visionBaseUrl() : creds.baseUrl();
         String visionApiKey = (creds.visionApiKey() != null && !creds.visionApiKey().isBlank())
@@ -1517,8 +1614,12 @@ public class MultimodalLlmClient {
 
         List<Map<String, Object>> userContent = new ArrayList<>();
         userContent.add(Map.of("type", "text", "text", userText));
-        if (contactSheetDataUri != null && !contactSheetDataUri.isBlank()) {
-            userContent.add(Map.of("type", "image_url", "image_url", Map.of("url", contactSheetDataUri)));
+        if (imageDataUris != null) {
+            for (String uri : imageDataUris) {
+                if (uri != null && !uri.isBlank()) {
+                    userContent.add(Map.of("type", "image_url", "image_url", Map.of("url", uri)));
+                }
+            }
         }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", creds.visionModel());
@@ -1528,7 +1629,7 @@ public class MultimodalLlmClient {
                 Map.of("role", "user", "content", userContent)
         ));
         try {
-            String content = sendChatCompletion(visionBaseUrl, visionApiKey, body, visionCurationTimeoutMs);
+            String content = sendChatCompletion(visionBaseUrl, visionApiKey, body, timeoutMs);
             String cleaned = extractJsonObject(content);
             if (cleaned != null) {
                 visionCurationCooldownUntil.remove(breakerKey);
@@ -1540,7 +1641,7 @@ public class MultimodalLlmClient {
             if (isTimeoutException(e)) {
                 visionCurationCooldownUntil.put(breakerKey, System.currentTimeMillis() + VISION_CURATION_COOLDOWN_MS);
                 log.warn("Vision curation timed out after {}ms for {}, activating 3-min circuit breaker: {}",
-                        visionCurationTimeoutMs, breakerKey, e.getMessage());
+                        timeoutMs, breakerKey, e.getMessage());
             } else {
                 log.warn("Vision curation fast path failed ({}), falling back to text stylist", e.getMessage());
             }

@@ -79,6 +79,22 @@ public class AiAsyncJobService {
                                            String styleTags,
                                            boolean removeWhiteBg,
                                            String clientRefKey) {
+        return submitFlatLayJob(userId, file, cropFile, cutoutFile, name, category, null,
+                color, material, styleTags, removeWhiteBg, clientRefKey);
+    }
+
+    public AiJobDto.JobVo submitFlatLayJob(Long userId,
+                                           MultipartFile file,
+                                           MultipartFile cropFile,
+                                           MultipartFile cutoutFile,
+                                           String name,
+                                           String category,
+                                           String subCategory,
+                                           String color,
+                                           String material,
+                                           String styleTags,
+                                           boolean removeWhiteBg,
+                                           String clientRefKey) {
         // Validate and read multipart bytes synchronously on the HTTP thread before async execution
         StorageService.StoredImage validatedSource = storageService.validateImageOnly(file);
         StorageService.StoredImage validatedCutout = null;
@@ -144,7 +160,7 @@ public class AiAsyncJobService {
             try {
                 VisionDto.FlatLayReconstructVo res = visionRecognitionService.reconstructGarmentFlatLayValidated(
                         userId, finalSource, finalCrop, finalCutout,
-                        safeName, category, color, material, styleTags, removeWhiteBg,
+                        safeName, category, subCategory, color, material, styleTags, removeWhiteBg,
                         (stageLabel, progress) -> updateStage(jobId, stageLabel, progress)
                 );
                 markSucceeded(jobId, res, "棚拍重建已完成");

@@ -32,6 +32,7 @@ import type {
   OutfitPlanVo,
   PreferenceAnalytics,
   ProductItem,
+  ReferencePieceInput,
   TryOnJob,
   TryOnResult,
   UserInfo,
@@ -221,6 +222,9 @@ export const outfitApi = {
     reviveIdle?: boolean;
     excludeItemIds?: number[];
     candidateCount?: number;
+    sourcePostId?: number;
+    inspirationImageUrl?: string;
+    referencePieces?: ReferencePieceInput[];
   }) => unwrap<OutfitPlanVo>(http.post('/outfit/recommend', payload, { timeout: 90000 })),
   recommendBatch: (payload: {
     triggerType?: string;
@@ -237,6 +241,9 @@ export const outfitApi = {
     reviveIdle?: boolean;
     excludeItemIds?: number[];
     candidateCount?: number;
+    sourcePostId?: number;
+    inspirationImageUrl?: string;
+    referencePieces?: ReferencePieceInput[];
   }) => unwrap<OutfitPlanVo[]>(http.post('/outfit/recommend/batch', payload, { timeout: 90000 })),
   createRemix: (payload: CreateRemixPlanPayload) =>
     unwrap<OutfitPlanVo>(http.post('/outfit/remix', payload, { timeout: 30000 })),

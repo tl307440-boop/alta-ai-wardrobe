@@ -649,6 +649,7 @@ public class CommunityService {
                     .id("bd-" + postId + "-" + idx++)
                     .name(m.getName())
                     .category(m.getCategory())
+                    .subCategory(m.getSubCategory())
                     .slotLabel(m.getSlotLabel())
                     .color(m.getColor())
                     .colorHex(m.getColorHex())
@@ -802,19 +803,39 @@ public class CommunityService {
 
         List<String> tags = jsonUtils.toStringList(post.getHashtagsJson());
         List<CommunityDto.WornItemVo> items = parseWornItems(post.getWornItemsJson());
+        if (!items.isEmpty()) {
+            List<WardrobeItem> viewerWardrobe = wardrobeItemMapper.selectList(
+                    new LambdaQueryWrapper<WardrobeItem>()
+                            .eq(WardrobeItem::getUserId, userId)
+                            .and(w -> w.isNull(WardrobeItem::getSourceType)
+                                    .or()
+                                    .ne(WardrobeItem::getSourceType, WardrobeService.SOURCE_REMIX_DRAFT)));
+            enrichWornItemsForViewer(items, viewerWardrobe, null);
+        }
+
         String piecesDesc = items.stream()
-                .map(CommunityDto.WornItemVo::getName)
-                .limit(3)
+                .map(it -> {
+                    String c = it.getColor() != null ? it.getColor().trim() : "";
+                    String n = it.getName() != null ? it.getName().trim() : "";
+                    if (!c.isEmpty() && !n.contains(c)) {
+                        return c + n;
+                    }
+                    return n;
+                })
+                .filter(s -> !s.isBlank())
+                .limit(6)
                 .collect(Collectors.joining(" + "));
-        String query = "参考「" + post.getAuthorName() + "」的日常分享（" + post.getTitle()
+        String query = "复刻「" + post.getAuthorName() + "」灵感穿搭（" + post.getTitle()
                 + (piecesDesc.isBlank() ? "" : "：" + piecesDesc)
-                + "），按我个人衣橱优先复刻";
+                + "）";
 
         return CommunityDto.RestyleVo.builder()
                 .postId(postId)
                 .restylesCount(count)
                 .promptQuery(query)
                 .styleTags(tags)
+                .coverImageUrl(post.getCoverImageUrl())
+                .referencePieces(items)
                 .build();
     }
 
@@ -1372,11 +1393,13 @@ public class CommunityService {
             item.setExternalLinks(ExternalSearchLinkBuilder.buildLinks(query, item.getCategory(), cap));
             if (viewerWardrobe != null && !viewerWardrobe.isEmpty()) {
                 VisionRecognitionService.MatchScoreResult match = visionRecognitionService.matchWornItemToWardrobe(
-                        viewerWardrobe, item.getCategory(), item.getName(), item.getColor(), item.getSvgType());
+                        viewerWardrobe, item.getCategory(), item.getSubCategory(), item.getName(), item.getColor(), item.getSvgType());
                 if (match != null) {
+                    item.setMatchedWardrobeItemId(match.itemId());
                     item.setMatchedWardrobeName(match.itemName());
                     item.setSimilarity(match.similarity());
                 } else {
+                    item.setMatchedWardrobeItemId(null);
                     item.setMatchedWardrobeName(null);
                     item.setSimilarity(0);
                 }

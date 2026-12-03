@@ -5,7 +5,7 @@ import { useAiJobsStore } from '@/stores/aiJobs';
 import { useToastStore } from '@/stores/toast';
 import { useWardrobeStore } from '@/stores/wardrobe';
 import { useSimulatedProgress } from '@/composables/useSimulatedProgress';
-import { SEASON_OPTIONS } from '@/utils/constants';
+import { SEASON_OPTIONS, inferSlotLabel, resolveItemSubType } from '@/utils/constants';
 import { cropImageRegion } from '@/utils/crop';
 import { tryBrowserCutout } from '@/utils/cutout';
 import { fetchSameOriginImageAsJpegFile } from '@/utils/outfitImageHandoff';
@@ -42,6 +42,8 @@ export interface CommunityEnrichedPiece extends CommunityWornItem {
   activeVisualSource: 'cutout' | 'flatlay';
   savedToCloset: boolean;
   refinedManually: boolean;
+  manuallyEdited: boolean;
+  flatLayRevision: number;
 }
 
 interface PostCutoutCache {
@@ -137,25 +139,76 @@ function inferSeasons(category: string, name: string): string[] {
   return ['春', '秋'];
 }
 
+function colorFamilyForMatch(color?: string): string | null {
+  const c = (color || '').toLowerCase();
+  if (!c) return null;
+  if (/黑|炭黑|墨黑/.test(c)) return 'black';
+  if (/白|米白|纯白|奶白|象牙/.test(c)) return 'white';
+  if (/灰|银/.test(c)) return 'gray';
+  if (/薄荷|绿|青|牛油果|橄榄|军绿/.test(c)) return 'green';
+  if (/蓝|牛仔|藏蓝|雾霾蓝|天蓝|湖蓝/.test(c)) return 'blue';
+  if (/粉|藕粉|玫|桃/.test(c)) return 'pink';
+  if (/红|酒红|砖红|枣红|橘|橙/.test(c)) return 'red';
+  if (/黄|鹅黄|奶黄|金/.test(c)) return 'yellow';
+  if (/紫|香芋|薰衣草/.test(c)) return 'purple';
+  if (/棕|咖|焦糖|卡其|燕麦|驼|大地|杏/.test(c)) return 'brown';
+  return null;
+}
+
+function colorBonusForMatch(colorA?: string, colorB?: string): number {
+  const a = (colorA || '').trim();
+  const b = (colorB || '').trim();
+  if (!a || !b) return 0;
+  if (a === b || a.includes(b) || b.includes(a)) return 14;
+  const famA = colorFamilyForMatch(a);
+  const famB = colorFamilyForMatch(b);
+  if (famA && famA === famB) return 9;
+  const distinct = new Set(['green', 'blue', 'pink', 'red', 'purple', 'yellow', 'black']);
+  if (famA && famB && famA !== famB && distinct.has(famA) && distinct.has(famB)) return -10;
+  return 0;
+}
+
+function hasSharedTwoChar(a?: string, b?: string): boolean {
+  const ca = (a || '').replace(/\s+/g, '');
+  const cb = (b || '').replace(/\s+/g, '');
+  for (let i = 0; i <= ca.length - 2; i++) {
+    if (cb.includes(ca.slice(i, i + 2))) return true;
+  }
+  return false;
+}
+
 function matchLocalWardrobe(
   wardrobe: WardrobeItem[],
   category: string,
   color: string,
-  svgType: string
-): { name: string; similarity: number } | null {
+  svgType: string,
+  name = '',
+  subCategory = ''
+): { id: number; name: string; similarity: number } | null {
   let best: WardrobeItem | null = null;
   let bestScore = 0;
+  const pieceSubType = resolveItemSubType(category, name, subCategory);
   for (const w of wardrobe) {
     if (w.category !== category) continue;
-    let score = 62;
-    if (w.svgType && w.svgType === svgType) score += 20;
-    if (w.color && color && (w.color.includes(color) || color.includes(w.color))) score += 14;
+    const itemSubType = resolveItemSubType(w.category, w.name, w.subCategory);
+    if (pieceSubType && itemSubType && pieceSubType !== itemSubType) continue;
+
+    let score = 60;
+    if (category === 'accessory') {
+      if (pieceSubType && pieceSubType === itemSubType) score += 24;
+      else if (hasSharedTwoChar(name, w.name)) score += 18;
+    } else {
+      if (w.svgType && svgType && w.svgType === svgType) score += 24;
+      else if (pieceSubType && pieceSubType === itemSubType) score += 18;
+    }
+    score += colorBonusForMatch(color, w.color);
+    score = Math.max(0, Math.min(98, score));
     if (score >= 82 && score > bestScore) {
-      bestScore = Math.min(96, score);
+      bestScore = score;
       best = w;
     }
   }
-  return best ? { name: best.name, similarity: bestScore } : null;
+  return best ? { id: best.id, name: best.name, similarity: bestScore } : null;
 }
 
 function makePieceKey(raw: Partial<CommunityWornItem>, idx: number): string {
@@ -180,6 +233,8 @@ function createPlainPiece(raw: CommunityWornItem, idx: number): CommunityEnriche
     activeVisualSource: 'cutout',
     savedToCloset: false,
     refinedManually: false,
+    manuallyEdited: false,
+    flatLayRevision: 0,
   };
 }
 
@@ -238,15 +293,18 @@ export function useCommunityCutout() {
     });
   }
 
+  function flatLayClientRefKey(pid: number, p: CommunityEnrichedPiece): string {
+    return p.flatLayRevision > 0 ? `community:${pid}:${p.key}:r${p.flatLayRevision}` : `community:${pid}:${p.key}`;
+  }
+
   function applyFlatLayJobToList(
     list: CommunityEnrichedPiece[],
     pid: number,
     job: AiAsyncJob<FlatLayReconstructResult>
   ): boolean {
-    const targetPrefix = `community:${pid}:`;
     const match = list.find(
       (p) =>
-        (job.clientRefKey && job.clientRefKey === `${targetPrefix}${p.key}`) ||
+        (job.clientRefKey && job.clientRefKey === flatLayClientRefKey(pid, p)) ||
         (p.flatLayJobId != null && p.flatLayJobId === job.id)
     );
     if (!match) return false;
@@ -322,13 +380,18 @@ export function useCommunityCutout() {
   }
 
   function scorePair(seg: DiscoveredGarmentResult, item: CommunityWornItem): number {
+    const hay = `${item.name || ''} ${item.slotLabel || ''} ${item.subCategory || ''}`;
+    // Hard prevent pants/stocking masks from colliding onto skirts, and vice versa
+    if (seg.spec.id === 'pants' && /裙/.test(hay)) return -1;
+    if (seg.spec.id === 'skirt' && /裤|丝袜|过膝袜|袜/.test(hay)) return -1;
+    if (seg.spec.id === 'pants' && /丝袜|过膝袜|袜/.test(hay) && item.category === 'accessory') return 1.8;
+
     const compat = categoriesCompatible(seg.category, item.category || '');
     if (!compat && bboxIoU(seg.bbox, item.bbox) <= 0.25) return -1;
 
     let score = compat ? 1.0 : 0.0;
     score += bboxIoU(seg.bbox, item.bbox) * 2.5;
 
-    const hay = `${item.name || ''} ${item.slotLabel || ''}`;
     if (seg.spec.id === 'skirt' && /裙/.test(hay)) score += 0.9;
     if (seg.spec.id === 'pants' && /裤/.test(hay)) score += 0.9;
     if (seg.spec.id === 'shoes' && /鞋|靴|高跟|乐福/.test(hay)) score += 0.8;
@@ -525,7 +588,8 @@ export function useCommunityCutout() {
           wardrobeStore.items,
           seg.category,
           seg.color,
-          seg.svgType
+          seg.svgType,
+          seg.name
         );
         const key = `seg-${seg.spec.id}-${sIdx}`;
         fused.push({
@@ -538,6 +602,7 @@ export function useCommunityCutout() {
           colorHex: seg.colorHex,
           svgType: seg.svgType,
           bbox: seg.bbox,
+          matchedWardrobeItemId: match?.id ?? null,
           matchedWardrobeName: match?.name ?? null,
           similarity: match?.similarity ?? undefined,
           cropFile: seg.cropFile,
@@ -553,6 +618,8 @@ export function useCommunityCutout() {
           activeVisualSource: 'cutout',
           savedToCloset: false,
           refinedManually: false,
+          manuallyEdited: false,
+          flatLayRevision: 0,
         });
       }
 
@@ -560,13 +627,14 @@ export function useCommunityCutout() {
 
       pieces.value = fused;
       detail.wornItems = fused.map(({
-        id, slotLabel, name, category, color, colorHex, price, brand, imageUrl,
-        svgType, bbox, matchedWardrobeName, similarity, externalLinks,
+        id, slotLabel, name, category, subCategory, color, colorHex, price, brand, imageUrl,
+        svgType, bbox, matchedWardrobeItemId, matchedWardrobeName, similarity, externalLinks,
       }) => ({
         id,
         slotLabel,
         name,
         category,
+        subCategory,
         color,
         colorHex,
         price,
@@ -574,6 +642,7 @@ export function useCommunityCutout() {
         imageUrl,
         svgType,
         bbox,
+        matchedWardrobeItemId,
         matchedWardrobeName,
         similarity,
         externalLinks,
@@ -633,6 +702,82 @@ export function useCommunityCutout() {
     saveCurrentToCache();
   }
 
+  function updatePieceMetadata(
+    pieceKey: string,
+    patch: {
+      name: string;
+      category: string;
+      subCategory?: string;
+      color: string;
+      colorHex: string;
+    },
+    detail?: CommunityPostDetail | null
+  ) {
+    const piece = pieces.value.find((p) => p.key === pieceKey);
+    if (!piece) return;
+
+    const cleanName = patch.name.trim() || piece.name;
+    const cleanCat = patch.category || piece.category || 'top';
+    const cleanSub = patch.subCategory?.trim() || undefined;
+    const cleanColor = patch.color.trim() || piece.color || '米白';
+    const cleanHex = patch.colorHex || piece.colorHex || '#DFD3C3';
+
+    piece.name = cleanName;
+    piece.category = cleanCat;
+    piece.subCategory = cleanSub;
+    piece.slotLabel = inferSlotLabel(cleanCat, cleanSub);
+    piece.color = cleanColor;
+    piece.colorHex = cleanHex;
+    piece.manuallyEdited = true;
+
+    // Invalidate any stale flat-lay generated under the wrong label/category
+    piece.flatLayRevision += 1;
+    piece.flatLayStatus = 'idle';
+    piece.flatLayJobId = null;
+    piece.flatLayStudioUrl = null;
+    piece.flatLayWhiteBgUrl = null;
+    piece.activeVisualSource = 'cutout';
+    piece.externalLinks = undefined;
+
+    const match = matchLocalWardrobe(
+      wardrobeStore.items,
+      cleanCat,
+      cleanColor,
+      piece.svgType || '',
+      cleanName,
+      cleanSub || ''
+    );
+    piece.matchedWardrobeItemId = match?.id ?? null;
+    piece.matchedWardrobeName = match?.name ?? null;
+    piece.similarity = match?.similarity ?? 0;
+
+    if (detail) {
+      detail.wornItems = pieces.value.map(({
+        id, slotLabel, name, category, subCategory, color, colorHex, price, brand, imageUrl,
+        svgType, bbox, matchedWardrobeItemId, matchedWardrobeName, similarity, externalLinks,
+      }) => ({
+        id,
+        slotLabel,
+        name,
+        category,
+        subCategory,
+        color,
+        colorHex,
+        price,
+        brand,
+        imageUrl,
+        svgType,
+        bbox,
+        matchedWardrobeItemId,
+        matchedWardrobeName,
+        similarity,
+        externalLinks,
+      }));
+    }
+    saveCurrentToCache(detail);
+    toast.show(`已纠正为「${cleanColor} · ${cleanName}」，可点「AI 棚拍平铺」或「用我的衣柜复刻」`);
+  }
+
   async function reconstructFlatLay(piece: CommunityEnrichedPiece, detail: CommunityPostDetail) {
     if (!flatLayApiReady.value) {
       toast.show('尚未配置云端生图或百炼多图编辑模型，请先配置后使用棚拍重建', '去配置', () =>
@@ -654,10 +799,11 @@ export function useCommunityCutout() {
       if (piece.cropFile) fd.append('cropFile', piece.cropFile);
       fd.append('name', piece.name || '穿搭单品');
       fd.append('category', piece.category || 'top');
+      if (piece.subCategory) fd.append('subCategory', piece.subCategory);
       if (piece.color) fd.append('color', piece.color);
-      fd.append('styleTags', [piece.slotLabel || '穿搭灵感', '极简棚拍'].join('、'));
+      fd.append('styleTags', [piece.subCategory || piece.slotLabel || '穿搭灵感', '极简棚拍'].join('、'));
       fd.append('removeWhiteBg', 'true');
-      const clientRefKey = `community:${detail.id}:${piece.key}`;
+      const clientRefKey = flatLayClientRefKey(detail.id, piece);
       fd.append('clientRefKey', clientRefKey);
 
       const job = await aiJobsStore.submitFlatLayJob(fd, clientRefKey);
@@ -715,15 +861,16 @@ export function useCommunityCutout() {
       await wardrobeStore.createItem({
         name: displayName || '灵感实拍单品',
         category: piece.category || 'top',
+        subCategory: piece.subCategory || undefined,
         color: piece.color || '米白',
         colorHex: piece.colorHex || '#DFD3C3',
         seasons: inferSeasons(piece.category || 'top', piece.name || ''),
-        styleTags: ['日常分享', piece.slotLabel || '百搭'],
+        styleTags: ['日常分享', piece.subCategory || piece.slotLabel || '百搭'],
         svgType: piece.svgType || 'tshirt',
         originalImageUrl: originalUrl,
         processedImageUrl: processedUrl,
         sourceType: 'screenshot',
-        isManuallyCorrected: piece.refinedManually,
+        isManuallyCorrected: piece.refinedManually || piece.manuallyEdited,
         price: piece.price ? Number(piece.price) : undefined,
       });
 
@@ -791,6 +938,7 @@ export function useCommunityCutout() {
     runCutoutAndBreakdown,
     applyManualMask,
     toggleVisualSource,
+    updatePieceMetadata,
     reconstructFlatLay,
     savePieceToCloset,
     saveAllPiecesToCloset,

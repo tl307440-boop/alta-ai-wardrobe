@@ -51,12 +51,13 @@ public class VisionController {
             @RequestParam(value = "cutoutFile", required = false) MultipartFile cutoutFile,
             @RequestParam("name") String name,
             @RequestParam(value = "category", defaultValue = "top") String category,
+            @RequestParam(value = "subCategory", required = false) String subCategory,
             @RequestParam(value = "color", required = false) String color,
             @RequestParam(value = "material", required = false) String material,
             @RequestParam(value = "styleTags", required = false) String styleTags,
             @RequestParam(value = "removeWhiteBg", defaultValue = "true") boolean removeWhiteBg) {
         return Result.ok(visionService.reconstructGarmentFlatLay(
-                UserContextHolder.getUserId(), file, cropFile, cutoutFile, name, category, color, material, styleTags, removeWhiteBg));
+                UserContextHolder.getUserId(), file, cropFile, cutoutFile, name, category, subCategory, color, material, styleTags, removeWhiteBg));
     }
 
     /** Async persistent job entrypoint for Studio Flat-Lay Reconstruction (survives tab switches / page refresh). */
@@ -67,6 +68,7 @@ public class VisionController {
             @RequestParam(value = "cutoutFile", required = false) MultipartFile cutoutFile,
             @RequestParam("name") String name,
             @RequestParam(value = "category", defaultValue = "top") String category,
+            @RequestParam(value = "subCategory", required = false) String subCategory,
             @RequestParam(value = "color", required = false) String color,
             @RequestParam(value = "material", required = false) String material,
             @RequestParam(value = "styleTags", required = false) String styleTags,
@@ -75,7 +77,7 @@ public class VisionController {
         return Result.ok("已提交后台 AI 棚拍重建任务",
                 aiAsyncJobService.submitFlatLayJob(
                         UserContextHolder.getUserId(), file, cropFile, cutoutFile,
-                        name, category, color, material, styleTags, removeWhiteBg, clientRefKey));
+                        name, category, subCategory, color, material, styleTags, removeWhiteBg, clientRefKey));
     }
 
     @PostMapping("/analyze-inspiration")

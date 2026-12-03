@@ -157,13 +157,25 @@ public class OutfitRecommendationService {
         return txt.contains("裤") && !txt.contains("短裤") && !txt.contains("裙");
     }
 
+    private boolean isRestyleRequest(OutfitDto.RecommendRequest req) {
+        if (req == null) return false;
+        if ("inspiration_restyle".equalsIgnoreCase(req.getTriggerType())) return true;
+        if (req.getReferencePieces() != null && !req.getReferencePieces().isEmpty()) return true;
+        return req.getInspirationImageUrl() != null && !req.getInspirationImageUrl().isBlank();
+    }
+
     private List<StyleCluster> detectActiveClusters(String scene, String userQuery) {
         String combined = (Objects.toString(scene, "") + " " + Objects.toString(userQuery, "")).toLowerCase(Locale.ROOT).trim();
         if (combined.isBlank()) {
             return Collections.emptyList();
         }
+        String qTrim = Objects.toString(userQuery, "").trim();
+        boolean isRestylePrompt = qTrim.startsWith("复刻「") || qTrim.startsWith("参考「") || scene.contains("灵感复刻");
         List<StyleCluster> matched = new ArrayList<>();
         for (StyleCluster cluster : STYLE_CLUSTERS) {
+            if (isRestylePrompt && "casual_retro".equals(cluster.key())) {
+                continue;
+            }
             if (cluster.triggers().stream().anyMatch(combined::contains)) {
                 matched.add(cluster);
             }
@@ -279,11 +291,14 @@ public class OutfitRecommendationService {
         }
 
         // Fill remaining candidate slots cleanly via fast deterministic scoring
+        boolean restyleMode = isRestyleRequest(safeReq);
         int safety = 0;
         while (plans.size() < targetCount && safety++ < targetCount + 2) {
-            List<ScoredItem> roundScored = scoreWardrobeItems(
-                    ctx.wardrobe, ctx.pref, ctx.weather.getTemp(), ctx.scene,
-                    safeReq.getUserQuery(), ctx.recentWearCounts, ctx.reviveIdle, workingExclude);
+            List<ScoredItem> roundScored = restyleMode
+                    ? scoreWardrobeForRestyle(ctx.wardrobe, ctx.pref, safeReq.getReferencePieces(), safeReq.getUserQuery(), workingExclude)
+                    : scoreWardrobeItems(
+                            ctx.wardrobe, ctx.pref, ctx.weather.getTemp(), ctx.scene,
+                            safeReq.getUserQuery(), ctx.recentWearCounts, ctx.reviveIdle, workingExclude);
             OutfitDto.RecommendRequest roundReq = copyRecommendRequestWithExcludes(safeReq, workingExclude);
             StylistOutput det = deterministicStylist(
                     ctx.wardrobe, roundScored, ctx.weather, ctx.triggerType,
@@ -292,9 +307,11 @@ public class OutfitRecommendationService {
 
             if ((sig.isEmpty() || seenSignatures.contains(sig)) && !plans.isEmpty()) {
                 Set<Long> altExclude = buildMixMatchExcludeSet(plans, safeReq.getExcludeItemIds(), anchorId);
-                List<ScoredItem> altScored = scoreWardrobeItems(
-                        ctx.wardrobe, ctx.pref, ctx.weather.getTemp(), ctx.scene,
-                        safeReq.getUserQuery(), ctx.recentWearCounts, ctx.reviveIdle, altExclude);
+                List<ScoredItem> altScored = restyleMode
+                        ? scoreWardrobeForRestyle(ctx.wardrobe, ctx.pref, safeReq.getReferencePieces(), safeReq.getUserQuery(), altExclude)
+                        : scoreWardrobeItems(
+                                ctx.wardrobe, ctx.pref, ctx.weather.getTemp(), ctx.scene,
+                                safeReq.getUserQuery(), ctx.recentWearCounts, ctx.reviveIdle, altExclude);
                 OutfitDto.RecommendRequest altReq = copyRecommendRequestWithExcludes(safeReq, altExclude);
                 StylistOutput altDet = deterministicStylist(
                         ctx.wardrobe, altScored, ctx.weather, ctx.triggerType,
@@ -340,6 +357,9 @@ public class OutfitRecommendationService {
         copy.setWeatherCity(src.getWeatherCity());
         copy.setReviveIdle(src.getReviveIdle());
         copy.setCandidateCount(src.getCandidateCount());
+        copy.setSourcePostId(src.getSourcePostId());
+        copy.setInspirationImageUrl(src.getInspirationImageUrl());
+        copy.setReferencePieces(src.getReferencePieces());
         copy.setExcludeItemIds(new ArrayList<>(excludes));
         return copy;
     }
@@ -415,8 +435,10 @@ public class OutfitRecommendationService {
         boolean reviveIdle = Boolean.TRUE.equals(req.getReviveIdle());
         Set<Long> excludeSet = req.getExcludeItemIds() != null
                 ? new HashSet<>(req.getExcludeItemIds()) : Collections.emptySet();
-        List<ScoredItem> scored = scoreWardrobeItems(
-                wardrobe, pref, weather.getTemp(), scene, req.getUserQuery(), recentWearCounts, reviveIdle, excludeSet);
+        List<ScoredItem> scored = isRestyleRequest(req)
+                ? scoreWardrobeForRestyle(wardrobe, pref, req.getReferencePieces(), req.getUserQuery(), excludeSet)
+                : scoreWardrobeItems(
+                        wardrobe, pref, weather.getTemp(), scene, req.getUserQuery(), recentWearCounts, reviveIdle, excludeSet);
 
         OutfitPlan basePlan = null;
         if (req.getBasePlanId() != null) {
@@ -466,6 +488,10 @@ public class OutfitRecommendationService {
         plan.setWeatherSnapshot(jsonUtils.toJson(ctx.weather));
         plan.setUserQuery(req.getRefineInstruction() != null && !req.getRefineInstruction().isBlank()
                 ? req.getRefineInstruction() : req.getUserQuery());
+        String safeInspoUrl = sanitizeSafeInspirationUrl(req.getInspirationImageUrl());
+        if (safeInspoUrl != null) {
+            plan.setInspirationImageUrl(safeInspoUrl);
+        }
         plan.setItemIds(jsonUtils.toJson(output.selectedItemIds));
         plan.setMissingItems(jsonUtils.toJson(output.missingItems));
         plan.setRecommendedProductIds(jsonUtils.toJson(
@@ -759,10 +785,16 @@ public class OutfitRecommendationService {
 
         JsonNode json = null;
         boolean usedVisualReview = false;
-        if (creds.visionActive() && prep.sheet != null && prep.sheet.dataUri() != null
-                && creds.visionModel() != null && !creds.visionModel().isBlank()) {
+        boolean restyleMode = isRestyleRequest(req);
+        String inspoDataUri = restyleMode ? loadInspirationDataUri(userId, req.getInspirationImageUrl()) : null;
+
+        if (creds.visionActive() && creds.visionModel() != null && !creds.visionModel().isBlank()
+                && (inspoDataUri != null || (prep.sheet != null && prep.sheet.dataUri() != null))) {
             try {
-                json = llmClient.curateOutfitPlanWithContactSheet(creds, prep.prompt, prep.sheet.dataUri());
+                String sheetUri = prep.sheet != null ? prep.sheet.dataUri() : null;
+                json = restyleMode && inspoDataUri != null
+                        ? llmClient.curateRestyleWithVision(creds, prep.prompt, inspoDataUri, sheetUri)
+                        : (sheetUri != null ? llmClient.curateOutfitPlanWithContactSheet(creds, prep.prompt, sheetUri) : null);
                 if (json != null && json.path("selectedItemIds").isArray() && !json.path("selectedItemIds").isEmpty()) {
                     usedVisualReview = true;
                 } else {
@@ -789,10 +821,16 @@ public class OutfitRecommendationService {
         LlmPromptPrep prep = prepareLlmPromptAndSheet(userId, scored, weather, scene, req, anchor, basePlan, pref, budget);
         JsonNode json = null;
         boolean usedVisualReview = false;
-        if (creds.visionActive() && prep.sheet != null && prep.sheet.dataUri() != null
-                && creds.visionModel() != null && !creds.visionModel().isBlank()) {
+        boolean restyleMode = isRestyleRequest(req);
+        String inspoDataUri = restyleMode ? loadInspirationDataUri(userId, req.getInspirationImageUrl()) : null;
+
+        if (creds.visionActive() && creds.visionModel() != null && !creds.visionModel().isBlank()
+                && (inspoDataUri != null || (prep.sheet != null && prep.sheet.dataUri() != null))) {
             try {
-                json = llmClient.curateOutfitBatchWithContactSheet(creds, prep.prompt, prep.sheet.dataUri(), targetCount);
+                String sheetUri = prep.sheet != null ? prep.sheet.dataUri() : null;
+                json = restyleMode && inspoDataUri != null
+                        ? llmClient.curateRestyleBatchWithVision(creds, prep.prompt, inspoDataUri, sheetUri, targetCount)
+                        : (sheetUri != null ? llmClient.curateOutfitBatchWithContactSheet(creds, prep.prompt, sheetUri, targetCount) : null);
                 if (json != null && ((json.path("plans").isArray() && !json.path("plans").isEmpty())
                         || (json.path("selectedItemIds").isArray() && !json.path("selectedItemIds").isEmpty()))) {
                     usedVisualReview = true;
@@ -835,7 +873,10 @@ public class OutfitRecommendationService {
     private LlmPromptPrep prepareLlmPromptAndSheet(Long userId, List<ScoredItem> scored, WeatherVo weather,
                                                    String scene, OutfitDto.RecommendRequest req, WardrobeItem anchor,
                                                    OutfitPlan basePlan, UserPreference pref, BigDecimal budget) {
-        List<WardrobeItem> sheetItems = selectDiverseContactSheetItems(scored, anchor, weather.getTemp(), req.getUserQuery(), 12);
+        boolean restyleMode = isRestyleRequest(req);
+        List<WardrobeItem> sheetItems = restyleMode
+                ? selectRestyleContactSheetItems(scored, req.getReferencePieces(), 12)
+                : selectDiverseContactSheetItems(scored, anchor, weather.getTemp(), req.getUserQuery(), 12);
         OutfitContactSheetService.ContactSheet sheet = contactSheetService.buildContactSheet(userId, sheetItems);
         Map<Long, String> idToSheetTag = new HashMap<>();
         if (sheet != null && sheet.tagToItemId() != null) {
@@ -844,7 +885,8 @@ public class OutfitRecommendationService {
             }
         }
 
-        List<Map<String, Object>> candidates = scored.stream().limit(25).map(si -> {
+        int candidateLimit = restyleMode ? 30 : 25;
+        List<Map<String, Object>> candidates = scored.stream().limit(candidateLimit).map(si -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", si.item.getId());
             if (idToSheetTag.containsKey(si.item.getId())) {
@@ -852,6 +894,9 @@ public class OutfitRecommendationService {
             }
             m.put("name", si.item.getName());
             m.put("category", si.item.getCategory());
+            if (si.item.getSubCategory() != null && !si.item.getSubCategory().isBlank()) {
+                m.put("subCategory", si.item.getSubCategory());
+            }
             m.put("one_piece_dress", isOnePieceEntity(si.item));
             m.put("color", si.item.getColor());
             m.put("material", Objects.toString(si.item.getMaterial(), ""));
@@ -878,6 +923,24 @@ public class OutfitRecommendationService {
         }
         if (req.getUserQuery() != null && !req.getUserQuery().isBlank()) {
             prompt.append("用户自然语言诉求：").append(req.getUserQuery()).append("\n");
+        }
+        if (restyleMode && req.getReferencePieces() != null && !req.getReferencePieces().isEmpty()) {
+            prompt.append("【原灵感图拆解目标单品清单（请逐件对照复刻，颜色与版型优先贴合，找不到相近款则列入 missingItems）】：\n");
+            for (OutfitDto.ReferencePieceInput rp : req.getReferencePieces()) {
+                if (rp == null) continue;
+                prompt.append("- 品类=").append(Objects.toString(rp.getCategory(), "top"));
+                if (rp.getSubCategory() != null && !rp.getSubCategory().isBlank()) {
+                    prompt.append("（子类=").append(rp.getSubCategory()).append("）");
+                }
+                prompt.append("，名称=").append(Objects.toString(rp.getName(), "单品"));
+                if (rp.getColor() != null && !rp.getColor().isBlank()) {
+                    prompt.append("，色系=").append(rp.getColor());
+                }
+                if (rp.getMatchedWardrobeItemId() != null && rp.getMatchedWardrobeItemId() > 0) {
+                    prompt.append("，高相似衣橱参考ID=").append(rp.getMatchedWardrobeItemId());
+                }
+                prompt.append("\n");
+            }
         }
         if (basePlan != null && req.getRefineInstruction() != null && !req.getRefineInstruction().isBlank()) {
             prompt.append("上一轮方案已选单品ID：").append(basePlan.getItemIds())
@@ -1067,6 +1130,10 @@ public class OutfitRecommendationService {
 
         Set<Long> excludeSet = req.getExcludeItemIds() != null
                 ? new HashSet<>(req.getExcludeItemIds()) : Collections.emptySet();
+
+        if (isRestyleRequest(req) && (req.getRefineInstruction() == null || req.getRefineInstruction().isBlank())) {
+            return deterministicRestyleStylist(wardrobe, scored, req, excludeSet);
+        }
 
         String q = Objects.toString(req.getUserQuery(), "").trim();
         if ("nl_query".equals(triggerType) && !q.isBlank()) {
@@ -2851,6 +2918,229 @@ public class OutfitRecommendationService {
         return selected;
     }
 
+    private String sanitizeSafeInspirationUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) return null;
+        String trimmed = rawUrl.trim();
+        if (trimmed.contains("..") || trimmed.contains("\\")) return null;
+        if (trimmed.startsWith("/uploads/") || trimmed.startsWith("/community/") || trimmed.startsWith("/alta/")) {
+            return trimmed.length() > 480 ? trimmed.substring(0, 480) : trimmed;
+        }
+        return null;
+    }
+
+    private String loadInspirationDataUri(Long userId, String inspirationImageUrl) {
+        String safe = sanitizeSafeInspirationUrl(inspirationImageUrl);
+        if (safe == null) return null;
+        try {
+            StorageService.StoredImage img = storageService.readCommunityImageForAi(userId, safe);
+            if (img == null || img.bytes() == null || img.bytes().length == 0) return null;
+            return llmClient.toCompactVisionDataUri("inspo_ref.jpg", img.mimeType(), img.bytes());
+        } catch (Exception e) {
+            log.warn("Failed to load inspiration image {} for restyle VLM: {}", safe, e.getMessage());
+            return null;
+        }
+    }
+
+    private List<ScoredItem> scoreWardrobeForRestyle(List<WardrobeItem> wardrobe,
+                                                     UserPreference pref,
+                                                     List<OutfitDto.ReferencePieceInput> referencePieces,
+                                                     String userQuery,
+                                                     Set<Long> excludeItemIds) {
+        List<String> queryTokens = extractQueryTokens(userQuery);
+        List<String> favStyles = jsonUtils.toStringList(pref.getFavoriteStyles());
+        Map<String, Double> styleWeights = jsonUtils.toDoubleMap(pref.getStyleWeights());
+
+        List<ScoredItem> result = new ArrayList<>();
+        for (WardrobeItem item : wardrobe) {
+            double bestPieceScore = 0.0;
+            if (referencePieces != null && !referencePieces.isEmpty()) {
+                for (OutfitDto.ReferencePieceInput rp : referencePieces) {
+                    if (rp == null) continue;
+                    bestPieceScore = Math.max(bestPieceScore, computePieceSimilarity(item, rp));
+                }
+            } else if (!queryTokens.isEmpty()) {
+                String hay = buildItemSearchHaystack(item);
+                long hits = queryTokens.stream().filter(hay::contains).count();
+                bestPieceScore = Math.min(0.85, hits * 0.14);
+            }
+
+            double tieBreaker = 0.08 * computeStylePref(item, favStyles, styleWeights);
+            double total = bestPieceScore + tieBreaker;
+            if (excludeItemIds != null && excludeItemIds.contains(item.getId())) {
+                total -= 0.40;
+            }
+            result.add(new ScoredItem(item, Math.max(0.0, Math.min(2.0, total))));
+        }
+        result.sort((a, b) -> Double.compare(b.score, a.score));
+        return result;
+    }
+
+    private double computePieceSimilarity(WardrobeItem item, OutfitDto.ReferencePieceInput rp) {
+        if (item == null || rp == null) return 0.0;
+        String rpCat = wardrobeService.refineCategory(
+                rp.getCategory() != null ? rp.getCategory() : "top",
+                rp.getSubCategory(),
+                rp.getName(),
+                null);
+        String itemCat = wardrobeService.refineCategory(
+                item.getCategory() != null ? item.getCategory() : "top",
+                item.getSubCategory(),
+                item.getName(),
+                item.getStyleTags());
+
+        boolean exactCat = rpCat.equalsIgnoreCase(itemCat);
+        boolean topOuterBridge = (("top".equals(rpCat) && "outerwear".equals(itemCat))
+                || ("outerwear".equals(rpCat) && "top".equals(itemCat)));
+        if (!exactCat && !topOuterBridge) {
+            return 0.0;
+        }
+
+        String rpSubType = VisionRecognitionService.resolveItemSubType(rpCat, rp.getName(), rp.getSubCategory());
+        String itemSubType = VisionRecognitionService.resolveItemSubType(itemCat, item.getName(), item.getSubCategory());
+        if (rpSubType != null && itemSubType != null && !rpSubType.equals(itemSubType)) {
+            return 0.0;
+        }
+
+        double score = exactCat ? 0.35 : 0.22;
+        if (rp.getMatchedWardrobeItemId() != null && Objects.equals(rp.getMatchedWardrobeItemId(), item.getId())) {
+            score += 0.45;
+        }
+        if (rpSubType != null && rpSubType.equals(itemSubType)) {
+            score += 0.22;
+        }
+
+        int colorBonus = VisionRecognitionService.colorSimilarityBonus(rp.getColor(), item.getColor());
+        if (colorBonus >= 14) score += 0.32;
+        else if (colorBonus >= 9) score += 0.20;
+        else if (colorBonus < 0) score -= 0.18;
+
+        List<String> rpTokens = extractQueryTokens(
+                Objects.toString(rp.getName(), "") + " " + Objects.toString(rp.getSubCategory(), ""));
+        String itemHay = buildItemSearchHaystack(item);
+        long tokenHits = rpTokens.stream().filter(itemHay::contains).count();
+        score += Math.min(0.28, tokenHits * 0.08);
+
+        return Math.max(0.0, Math.min(1.5, score));
+    }
+
+    private List<WardrobeItem> selectRestyleContactSheetItems(List<ScoredItem> scored,
+                                                              List<OutfitDto.ReferencePieceInput> referencePieces,
+                                                              int maxCount) {
+        List<WardrobeItem> selected = new ArrayList<>();
+        Set<Long> seenIds = new LinkedHashSet<>();
+
+        if (referencePieces != null && !referencePieces.isEmpty()) {
+            for (OutfitDto.ReferencePieceInput rp : referencePieces) {
+                if (rp == null || selected.size() >= maxCount) continue;
+                List<WardrobeItem> topForPiece = scored.stream()
+                        .map(s -> s.item)
+                        .filter(w -> w.getId() != null && !seenIds.contains(w.getId()))
+                        .filter(w -> computePieceSimilarity(w, rp) >= 0.25)
+                        .sorted((a, b) -> Double.compare(computePieceSimilarity(b, rp), computePieceSimilarity(a, rp)))
+                        .limit(2)
+                        .toList();
+                for (WardrobeItem w : topForPiece) {
+                    if (selected.size() >= maxCount) break;
+                    if (seenIds.add(w.getId())) {
+                        selected.add(w);
+                    }
+                }
+            }
+        }
+        for (ScoredItem si : scored) {
+            if (selected.size() >= maxCount) break;
+            WardrobeItem w = si.item;
+            if (w.getId() != null && seenIds.add(w.getId())) {
+                selected.add(w);
+            }
+        }
+        return selected;
+    }
+
+    private StylistOutput deterministicRestyleStylist(List<WardrobeItem> wardrobe,
+                                                      List<ScoredItem> scored,
+                                                      OutfitDto.RecommendRequest req,
+                                                      Set<Long> excludeSet) {
+        Map<String, WardrobeItem> chosen = new LinkedHashMap<>();
+        List<OutfitDto.MissingSlotVo> missing = new ArrayList<>();
+        List<String> matchedNames = new ArrayList<>();
+        Set<Long> usedIds = new HashSet<>();
+
+        List<OutfitDto.ReferencePieceInput> refs = req.getReferencePieces() != null
+                ? req.getReferencePieces() : Collections.emptyList();
+
+        for (OutfitDto.ReferencePieceInput rp : refs) {
+            if (rp == null) continue;
+            String rpCat = wardrobeService.refineCategory(
+                    rp.getCategory() != null ? rp.getCategory() : "top",
+                    rp.getSubCategory(),
+                    rp.getName(),
+                    null);
+            boolean onePiece = isOnePieceMeta(rpCat, rp.getSubCategory(), rp.getName(), null);
+            String targetSlot = onePiece ? "dress" : rpCat;
+            if (chosen.containsKey(targetSlot)) continue;
+            if ("dress".equals(targetSlot) && (chosen.containsKey("top") || chosen.containsKey("bottom"))) continue;
+            if (("top".equals(targetSlot) || "bottom".equals(targetSlot)) && chosen.containsKey("dress")) continue;
+
+            WardrobeItem best = null;
+            double bestSim = 0.0;
+            for (WardrobeItem item : wardrobe) {
+                if (item.getId() == null || usedIds.contains(item.getId())) continue;
+                double sim = computePieceSimilarity(item, rp);
+                if (excludeSet != null && excludeSet.contains(item.getId())) {
+                    sim -= 0.25;
+                }
+                if (sim > bestSim) {
+                    bestSim = sim;
+                    best = item;
+                }
+            }
+
+            if (best != null && bestSim >= 0.48) {
+                String actualSlot = isOnePieceEntity(best) ? "dress" : best.getCategory();
+                if (!chosen.containsKey(actualSlot)) {
+                    chosen.put(actualSlot, best);
+                    usedIds.add(best.getId());
+                    matchedNames.add(best.getName());
+                }
+            } else {
+                String mName = (rp.getName() != null && !rp.getName().isBlank()) ? rp.getName().trim() : "灵感同款单品";
+                String mColor = (rp.getColor() != null && !rp.getColor().isBlank()) ? rp.getColor().trim() : "米白";
+                String mHex = (rp.getColorHex() != null && !rp.getColorHex().isBlank()) ? rp.getColorHex().trim() : "#DFD3C3";
+                missing.add(OutfitDto.MissingSlotVo.builder()
+                        .category(rpCat)
+                        .name(mName)
+                        .color(mColor)
+                        .colorHex(mHex)
+                        .svgType(wardrobeService.inferSvgType(rpCat, mName))
+                        .keywords((mColor + " " + mName).trim())
+                        .reason("衣橱暂缺与原灵感图相近的「" + mName + "」，建议补全或搜同款")
+                        .build());
+            }
+        }
+
+        // If referencePieces was empty or yielded no owned items, fall back to top scored items avoiding unrelated drift
+        if (chosen.isEmpty()) {
+            pickDynamicOutfitSlots(scored, chosen, 20, Objects.toString(req.getUserQuery(), ""), Collections.emptyList());
+        }
+
+        String titleSuffix = matchedNames.isEmpty()
+                ? "同款比对方案"
+                : matchedNames.stream().limit(2).collect(Collectors.joining(" × "));
+        String themeTitle = "灵感复刻 · " + (titleSuffix.length() > 16 ? titleSuffix.substring(0, 16) : titleSuffix);
+        String reasoning;
+        if (!matchedNames.isEmpty() && !missing.isEmpty()) {
+            String missingStr = missing.stream().map(OutfitDto.MissingSlotVo::getName).collect(Collectors.joining("、"));
+            reasoning = "已对照原灵感单品从你的衣橱匹配「" + String.join("、", matchedNames)
+                    + "」；衣橱暂缺「" + missingStr + "」，已列入缺品补全与同款搜图列表，未强行凑数。";
+        } else if (!matchedNames.isEmpty()) {
+            reasoning = "已按原灵感图的单品品类与色彩基调，从你的衣橱精准复刻「" + String.join("、", matchedNames) + "」。";
+        } else {
+            reasoning = "当前衣橱暂缺与原灵感图高度匹配的同款单品，已为你保留核心缺品槽位用于搜同款或自由替换。";
+        }
+        return new StylistOutput(themeTitle, orderedIds(chosen), missing, reasoning, missing.isEmpty() ? 95.0 : 89.0);
+    }
+
     private String firstNonBlank(String... values) {
         if (values == null) return null;
         for (String v : values) {
@@ -3229,6 +3519,7 @@ public class OutfitRecommendationService {
                 .sceneTag(plan.getSceneTag())
                 .weatherSnapshot(weatherSnap)
                 .userQuery(plan.getUserQuery())
+                .inspirationImageUrl(plan.getInspirationImageUrl())
                 .slots(slots)
                 .missingItems(missing)
                 .recommendedProducts(products != null ? products : Collections.emptyList())
@@ -3313,6 +3604,7 @@ public class OutfitRecommendationService {
     }
 
     private String resolveScene(String triggerType, OutfitDto.RecommendRequest req, WeatherVo weather) {
+        if (isRestyleRequest(req)) return "灵感复刻";
         if (req.getSceneTag() != null && !req.getSceneTag().isBlank()) return req.getSceneTag();
         if ("anchor_item".equals(triggerType)) return "单品锚点驱动";
         if ("nl_query".equals(triggerType) && req.getUserQuery() != null) {

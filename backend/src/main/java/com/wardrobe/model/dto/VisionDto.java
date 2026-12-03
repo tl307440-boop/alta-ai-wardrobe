@@ -111,6 +111,7 @@ public class VisionDto {
         private String slotLabel;
         private String name;
         private String category;
+        private String subCategory;
         private String color;
         private String colorHex;
         private String svgType;

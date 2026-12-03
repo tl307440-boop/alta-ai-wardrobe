@@ -470,7 +470,13 @@ function extractDominantColorFromCanvas(canvas: HTMLCanvasElement): { color: str
   if (h > 52 && h <= 78) {
     return l > 0.65 ? { color: '米白', colorHex: '#F3EDE2' } : { color: '卡其', colorHex: '#C7B299' };
   }
-  if (h > 78 && h <= 165) {
+  if (h >= 145 && h <= 195 && l >= 0.45 && s >= 0.25) {
+    return { color: '薄荷绿', colorHex: hex };
+  }
+  if (h > 78 && h < 145) {
+    return l > 0.6 ? { color: '浅绿', colorHex: hex } : { color: '橄榄绿', colorHex: hex };
+  }
+  if (h >= 145 && h <= 165) {
     return { color: '橄榄绿', colorHex: hex };
   }
   if (h > 165 && h <= 255) {

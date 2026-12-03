@@ -304,10 +304,36 @@ public class WardrobeService {
                 || combined.contains("tote") || combined.contains("bag");
     }
 
+    public static boolean isAccessoryMeta(String name, String subCategory) {
+        String nm = Objects.toString(name, "").trim().toLowerCase(Locale.ROOT);
+        String sub = Objects.toString(subCategory, "").trim().toLowerCase(Locale.ROOT);
+        String combined = nm + " " + sub;
+        if (combined.isBlank()) {
+            return false;
+        }
+        return combined.contains("丝袜") || combined.contains("过膝袜") || combined.contains("长筒袜")
+                || combined.contains("连裤袜") || combined.contains("打底袜") || combined.contains("渔网袜")
+                || combined.contains("吊带袜") || combined.contains("堆堆袜") || combined.contains("中筒袜")
+                || combined.contains("袜子") || combined.contains("袜饰") || nm.endsWith("袜") || sub.endsWith("袜")
+                || combined.contains("耳环") || combined.contains("耳钉") || combined.contains("耳饰")
+                || combined.contains("耳夹") || combined.contains("发夹") || combined.contains("发卡")
+                || combined.contains("发箍") || combined.contains("发饰") || combined.contains("发圈")
+                || combined.contains("发带") || combined.contains("头饰") || combined.contains("抓夹")
+                || combined.contains("鲨鱼夹") || combined.contains("项链") || combined.contains("颈链")
+                || combined.contains("锁骨链") || combined.contains("手链") || combined.contains("手镯")
+                || combined.contains("手串") || combined.contains("戒指") || combined.contains("胸针")
+                || combined.contains("墨镜") || combined.contains("太阳镜") || combined.contains("围巾")
+                || combined.contains("丝巾") || combined.contains("腰带") || combined.contains("皮带")
+                || combined.contains("帽子") || combined.contains("贝雷帽") || combined.contains("棒球帽");
+    }
+
     public String refineCategory(String rawCategory, String subCategory, String name, String styleTags) {
         String norm = normalizeCategory(rawCategory);
         if ("accessory".equals(norm) && isBagMeta(name, subCategory)) {
             return "bag";
+        }
+        if (isAccessoryMeta(name, subCategory) && !isBagMeta(name, subCategory)) {
+            return "accessory";
         }
         if ("top".equals(norm) && OutfitRecommendationService.isOnePieceMeta(norm, subCategory, name, styleTags)) {
             return "dress";

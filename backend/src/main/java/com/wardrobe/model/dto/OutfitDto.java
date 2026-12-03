@@ -14,8 +14,18 @@ import java.util.List;
 public class OutfitDto {
 
     @Data
+    public static class ReferencePieceInput {
+        private String name;
+        private String category;
+        private String subCategory;
+        private String color;
+        private String colorHex;
+        private Long matchedWardrobeItemId;
+    }
+
+    @Data
     public static class RecommendRequest {
-        /** daily_weather | nl_query | anchor_item | inspiration_img */
+        /** daily_weather | nl_query | anchor_item | inspiration_img | inspiration_restyle */
         private String triggerType = "daily_weather";
         private String sceneTag;
         private String userQuery;
@@ -34,6 +44,10 @@ public class OutfitDto {
         private List<Long> excludeItemIds;
         /** Optional candidate batch size (1..3) used by /outfit/recommend/batch */
         private Integer candidateCount;
+        /** Optional inspiration source for 1:1 wardrobe restyling */
+        private Long sourcePostId;
+        private String inspirationImageUrl;
+        private List<ReferencePieceInput> referencePieces;
     }
 
     @Data
@@ -311,6 +325,7 @@ public class OutfitDto {
         private String sceneTag;
         private WeatherVo weatherSnapshot;
         private String userQuery;
+        private String inspirationImageUrl;
         private List<PlanSlotVo> slots;
         private List<MissingSlotVo> missingItems;
         private List<ProductVo> recommendedProducts;

@@ -11,8 +11,9 @@ import {
   type CommunityEnrichedPiece,
 } from '@/composables/useCommunityCutout';
 import { useOutfitRemix, type RemixDraftCandidate } from '@/composables/useOutfitRemix';
+import { CATEGORY_OPTIONS, COLOR_SWATCHES, SUB_CATEGORY_PRESETS } from '@/utils/constants';
 import { getThumbUrl } from '@/utils/mediaThumb';
-import type { CommunityPostDetail } from '@/types';
+import type { CommunityPostDetail, ReferencePieceInput } from '@/types';
 import AppIcon from './AppIcon.vue';
 import AltaProgressBar from './AltaProgressBar.vue';
 import GarmentVisual from './GarmentVisual.vue';
@@ -58,6 +59,7 @@ const {
   runCutoutAndBreakdown,
   applyManualMask,
   toggleVisualSource,
+  updatePieceMetadata,
   reconstructFlatLay,
   savePieceToCloset,
   saveAllPiecesToCloset,
@@ -78,6 +80,50 @@ const handingOffStudio = ref(false);
 const expandedLinksId = ref<string | null>(null);
 const hoveredPieceKey = ref<string | null>(null);
 const showDirectSearch = ref(false);
+const editingPieceKey = ref<string | null>(null);
+const editDraft = reactive({
+  name: '',
+  category: 'top',
+  subCategory: '',
+  color: '',
+  colorHex: '#DFD3C3',
+});
+
+function startEditPiece(piece: CommunityEnrichedPiece) {
+  if (editingPieceKey.value === piece.key) {
+    editingPieceKey.value = null;
+    return;
+  }
+  editingPieceKey.value = piece.key;
+  editDraft.name = piece.name || '';
+  editDraft.category = piece.category || 'top';
+  editDraft.subCategory = piece.subCategory || '';
+  editDraft.color = piece.color || '米白';
+  editDraft.colorHex = piece.colorHex || '#DFD3C3';
+}
+
+function selectEditCategory(catKey: string) {
+  editDraft.category = catKey;
+  const presets = SUB_CATEGORY_PRESETS[catKey] || [];
+  if (editDraft.subCategory && !presets.includes(editDraft.subCategory)) {
+    editDraft.subCategory = '';
+  }
+}
+
+function applyPieceCorrection(piece: CommunityEnrichedPiece) {
+  updatePieceMetadata(
+    piece.key,
+    {
+      name: editDraft.name,
+      category: editDraft.category,
+      subCategory: editDraft.subCategory,
+      color: editDraft.color,
+      colorHex: editDraft.colorHex,
+    },
+    detail.value
+  );
+  editingPieceKey.value = null;
+}
 
 const maskEditor = reactive({
   open: false,
@@ -99,6 +145,7 @@ watch(
     expandedLinksId.value = null;
     hoveredPieceKey.value = null;
     showDirectSearch.value = false;
+    editingPieceKey.value = null;
     maskEditor.open = false;
     resetForPost(id ?? null);
 
@@ -280,19 +327,62 @@ async function restyleWithMyCloset() {
   if (!detail.value || restyling.value) return;
   restyling.value = true;
   const target = detail.value;
-  toast.show('正在调用你的个人衣橱进行 1:1 复刻搭配…');
+  toast.show('正在对照原灵感图与单品结构，从你的衣橱 1:1 复刻搭配…');
   try {
     const res = await communityApi.restyle(target.id);
     target.restylesCount = res.restylesCount;
-    lookbookStore.triggerMode = 'nl';
-    lookbookStore.nlQuery = res.promptQuery;
-    await lookbookStore.generateRecommendation({
-      triggerType: 'nl_query',
-      userQuery: res.promptQuery,
+
+    const activeList =
+      enrichedPieces.value.length > 0 ? enrichedPieces.value : res.referencePieces || [];
+    const referencePieces: ReferencePieceInput[] = activeList.slice(0, 8).map((p) => ({
+      name: p.name,
+      category: p.category,
+      subCategory: p.subCategory,
+      color: p.color,
+      colorHex: p.colorHex,
+      matchedWardrobeItemId: p.matchedWardrobeItemId ?? null,
+    }));
+
+    const pieceSummary = activeList
+      .slice(0, 6)
+      .map((p) => {
+        const c = (p.color || '').trim();
+        const n = (p.name || '').trim();
+        return c && !n.includes(c) ? `${c}${n}` : n;
+      })
+      .filter(Boolean)
+      .join(' + ');
+
+    const promptQuery = pieceSummary
+      ? `复刻「${target.authorName}」灵感穿搭（${target.title}：${pieceSummary}）`
+      : res.promptQuery;
+
+    const inspoImgUrl = res.coverImageUrl || target.coverImageUrl;
+    lookbookStore.setRestyleOrigin({
+      postId: target.id,
+      title: target.title,
+      coverImageUrl: inspoImgUrl,
     });
-    emit('close');
-    router.push('/lookbook');
-    toast.show('已按同款灵感为你生成个人衣橱复刻方案');
+    lookbookStore.triggerMode = 'nl';
+    lookbookStore.nlQuery = promptQuery;
+
+    const plan = await lookbookStore.generateRecommendation({
+      triggerType: 'inspiration_restyle',
+      userQuery: promptQuery,
+      sourcePostId: target.id,
+      inspirationImageUrl: inspoImgUrl,
+      referencePieces,
+    });
+
+    await router.push({
+      path: '/lookbook',
+      query: {
+        mode: 'collage',
+        ...(plan?.id ? { planId: String(plan.id) } : {}),
+        fromPostId: String(target.id),
+      },
+    });
+    toast.show('已对照原灵感图从你的衣橱完成高相似复刻，可随时点击顶部返回原灵感页');
   } catch (e: any) {
     toast.show(e?.message || '复刻失败，请稍后重试');
   } finally {
@@ -322,6 +412,7 @@ async function remixCutoutsToLookbook() {
     return {
       name: p.name,
       category: p.category || 'top',
+      subCategory: p.subCategory,
       color: p.color || '米白',
       colorHex: p.colorHex || '#EFECE6',
       svgType: p.svgType,
@@ -342,6 +433,12 @@ async function remixCutoutsToLookbook() {
     return;
   }
 
+  lookbookStore.setRestyleOrigin({
+    postId: target.id,
+    title: target.title,
+    coverImageUrl: target.coverImageUrl,
+  });
+
   await sendToLookbookRemix({
     themeTitle: `灵感 Remix · ${target.title.slice(0, 22)}`,
     sceneTag: target.sceneTag || '灵感 Remix 试穿',
@@ -349,7 +446,7 @@ async function remixCutoutsToLookbook() {
     sourceImageUrl: target.coverImageUrl,
     candidates,
     targetMode: 'collage',
-    onBeforeNavigate: () => emit('close'),
+    fromPostId: target.id,
   });
 }
 </script>
@@ -648,6 +745,18 @@ async function remixCutoutsToLookbook() {
                             {{ item.slotLabel || '单品' }}
                           </span>
                           <span
+                            v-if="item.subCategory"
+                            class="text-[10.5px] px-1.5 py-0.5 rounded bg-[#F5F5F5] border border-black/[0.06] text-[#444444]"
+                          >
+                            {{ item.subCategory }}
+                          </span>
+                          <span
+                            v-if="item.manuallyEdited"
+                            class="text-[10px] px-1.5 py-0.5 rounded bg-black text-white font-medium"
+                          >
+                            已纠正
+                          </span>
+                          <span
                             v-if="item.matchedWardrobeName"
                             class="text-[10.5px] px-1.5 py-0.5 rounded bg-[#F0FDF4] text-[#15803D] font-medium"
                           >
@@ -675,10 +784,16 @@ async function remixCutoutsToLookbook() {
                           <span v-if="item.price != null" class="text-black font-semibold">¥{{ item.price }}</span>
                         </div>
 
-                        <div
-                          v-if="canEditMask(item) || item.cutoutDataUrl || item.cropDataUrl"
-                          class="flex items-center flex-wrap gap-3 pt-1.5 text-[11px] text-[#555555]"
-                        >
+                        <div class="flex items-center flex-wrap gap-3 pt-1.5 text-[11px] text-[#555555]">
+                          <button
+                            type="button"
+                            @click="startEditPiece(item)"
+                            class="inline-flex items-center gap-1 font-medium transition"
+                            :class="editingPieceKey === item.key ? 'text-black underline underline-offset-4' : 'hover:text-black'"
+                          >
+                            <AppIcon name="edit" :size="11" />
+                            {{ editingPieceKey === item.key ? '收起纠正' : '纠正名称/分类' }}
+                          </button>
                           <button
                             v-if="canEditMask(item)"
                             type="button"
@@ -689,7 +804,7 @@ async function remixCutoutsToLookbook() {
                             精修抠图
                           </button>
                           <button
-                            v-if="item.flatLayStatus !== 'done'"
+                            v-if="(canEditMask(item) || item.cutoutDataUrl || item.cropDataUrl) && item.flatLayStatus !== 'done'"
                             type="button"
                             @click="reconstructFlatLay(item, detail)"
                             :disabled="item.flatLayStatus === 'running'"
@@ -702,27 +817,34 @@ async function remixCutoutsToLookbook() {
                             />
                             {{ item.flatLayStatus === 'running' ? '棚拍生成中…' : 'AI 棚拍平铺' }}
                           </button>
-                          <span
-                            v-else-if="item.flatLayStudioUrl"
-                            class="inline-flex items-center rounded-full bg-white border border-black/[0.08] p-0.5 text-[10px]"
-                          >
+                          <template v-else-if="item.flatLayStudioUrl">
+                            <span class="inline-flex items-center rounded-full bg-white border border-black/[0.08] p-0.5 text-[10px]">
+                              <button
+                                type="button"
+                                @click="toggleVisualSource(item, 'flatlay')"
+                                class="px-1.5 py-0.5 rounded-full transition"
+                                :class="item.activeVisualSource === 'flatlay' ? 'bg-black text-white' : 'text-[#666666] hover:text-black'"
+                              >
+                                棚拍图
+                              </button>
+                              <button
+                                type="button"
+                                @click="toggleVisualSource(item, 'cutout')"
+                                class="px-1.5 py-0.5 rounded-full transition"
+                                :class="item.activeVisualSource === 'cutout' ? 'bg-black text-white' : 'text-[#666666] hover:text-black'"
+                              >
+                                原抠图
+                              </button>
+                            </span>
                             <button
                               type="button"
-                              @click="toggleVisualSource(item, 'flatlay')"
-                              class="px-1.5 py-0.5 rounded-full transition"
-                              :class="item.activeVisualSource === 'flatlay' ? 'bg-black text-white' : 'text-[#666666] hover:text-black'"
+                              @click="reconstructFlatLay(item, detail)"
+                              class="inline-flex items-center gap-1 hover:text-black transition"
                             >
-                              棚拍图
+                              <AppIcon name="refresh" :size="10" />
+                              重绘棚拍
                             </button>
-                            <button
-                              type="button"
-                              @click="toggleVisualSource(item, 'cutout')"
-                              class="px-1.5 py-0.5 rounded-full transition"
-                              :class="item.activeVisualSource === 'cutout' ? 'bg-black text-white' : 'text-[#666666] hover:text-black'"
-                            >
-                              原抠图
-                            </button>
-                          </span>
+                          </template>
                         </div>
                       </div>
 
@@ -750,6 +872,119 @@ async function remixCutoutsToLookbook() {
                           class="px-2.5 py-1 rounded-full border border-black/15 bg-white hover:bg-[#F5F5F5] text-[11px] text-black transition"
                         >
                           {{ expandedLinksId === item.key ? '收起比价' : '搜外站同款' }}
+                        </button>
+                      </div>
+                    </div>
+
+                    <!-- Inline Piece Correction Editor -->
+                    <div
+                      v-if="editingPieceKey === item.key"
+                      class="pt-2.5 border-t border-black/[0.08] bg-white rounded-xl p-3 space-y-2.5"
+                    >
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-[11.5px] font-semibold text-black">纠正识别属性（同步更新衣橱匹配、棚拍重建与复刻）</span>
+                      </div>
+
+                      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label class="block text-[10.5px] text-[#666666] mb-1">单品名称</label>
+                          <input
+                            v-model="editDraft.name"
+                            type="text"
+                            placeholder="如：薄荷绿过膝袜、珍珠耳环"
+                            class="w-full px-3 py-1.5 rounded-lg bg-[#F5F5F5] border border-black/[0.08] focus:bg-white focus:border-black outline-none text-[12px] text-black"
+                          />
+                        </div>
+                        <div>
+                          <label class="block text-[10.5px] text-[#666666] mb-1">颜色名称</label>
+                          <input
+                            v-model="editDraft.color"
+                            type="text"
+                            placeholder="如：薄荷绿、炭黑、银色"
+                            class="w-full px-3 py-1.5 rounded-lg bg-[#F5F5F5] border border-black/[0.08] focus:bg-white focus:border-black outline-none text-[12px] text-black"
+                          />
+                        </div>
+                      </div>
+
+                      <div class="space-y-1.5">
+                        <label class="block text-[10.5px] text-[#666666]">主分类</label>
+                        <div class="flex flex-wrap gap-1.5">
+                          <button
+                            v-for="cat in CATEGORY_OPTIONS"
+                            :key="cat.key"
+                            type="button"
+                            @click="selectEditCategory(cat.key)"
+                            class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
+                            :class="
+                              editDraft.category === cat.key
+                                ? 'bg-black text-white border-black'
+                                : 'bg-[#FAFAFA] text-[#555555] border-black/[0.08] hover:border-black/30'
+                            "
+                          >
+                            {{ cat.label }}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div v-if="SUB_CATEGORY_PRESETS[editDraft.category]?.length" class="space-y-1.5">
+                        <label class="block text-[10.5px] text-[#666666]">二级细分（点击选择，提升 AI 棚拍与同款匹配准确度）</label>
+                        <div class="flex flex-wrap gap-1.5">
+                          <button
+                            v-for="sub in SUB_CATEGORY_PRESETS[editDraft.category]"
+                            :key="sub"
+                            type="button"
+                            @click="editDraft.subCategory = editDraft.subCategory === sub ? '' : sub"
+                            class="px-2.5 py-0.5 rounded-full text-[11px] border transition"
+                            :class="
+                              editDraft.subCategory === sub
+                                ? 'bg-black text-white border-black font-medium'
+                                : 'bg-white text-[#555555] border-black/[0.08] hover:border-black/30'
+                            "
+                          >
+                            {{ sub }}
+                          </button>
+                        </div>
+                        <input
+                          v-model="editDraft.subCategory"
+                          type="text"
+                          placeholder="或输入自定义细分（如：蕾丝过膝袜、蝴蝶结发卡）"
+                          class="w-full px-3 py-1.5 rounded-lg bg-[#F5F5F5] border border-black/[0.08] focus:bg-white focus:border-black outline-none text-[11.5px] text-black"
+                        />
+                      </div>
+
+                      <div class="space-y-1.5">
+                        <label class="block text-[10.5px] text-[#666666]">快速选色</label>
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <button
+                            v-for="sw in COLOR_SWATCHES"
+                            :key="sw.name"
+                            type="button"
+                            @click="
+                              editDraft.color = sw.name;
+                              editDraft.colorHex = sw.hex;
+                            "
+                            class="w-5 h-5 rounded-full border transition"
+                            :style="{ backgroundColor: sw.hex }"
+                            :class="editDraft.color === sw.name ? 'border-black scale-110 ring-2 ring-black/20' : 'border-black/15'"
+                            :title="sw.name"
+                          />
+                        </div>
+                      </div>
+
+                      <div class="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          @click="editingPieceKey = null"
+                          class="px-3 py-1.5 rounded-full border border-black/15 text-[11.5px] text-[#555555] hover:text-black transition"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          @click="applyPieceCorrection(item)"
+                          class="px-3.5 py-1.5 rounded-full bg-black text-white text-[11.5px] font-medium hover:bg-black/85 transition"
+                        >
+                          应用纠正
                         </button>
                       </div>
                     </div>

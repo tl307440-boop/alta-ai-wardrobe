@@ -19,6 +19,7 @@ public class CommunityDto {
         private String id;
         private String name;
         private String category;
+        private String subCategory;
         private String slotLabel;
         private String color;
         private String colorHex;
@@ -28,6 +29,7 @@ public class CommunityDto {
         private String imageUrl;
         private String svgType;
         private VisionDto.BoundingBox bbox;
+        private Long matchedWardrobeItemId;
         private String matchedWardrobeName;
         private Integer similarity;
         private List<ExternalSearchLinkBuilder.ExternalSearchLink> externalLinks;
@@ -220,6 +222,8 @@ public class CommunityDto {
         private int restylesCount;
         private String promptQuery;
         private List<String> styleTags;
+        private String coverImageUrl;
+        private List<WornItemVo> referencePieces;
     }
 
     @Data

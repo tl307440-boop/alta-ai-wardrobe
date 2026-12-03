@@ -21,6 +21,7 @@ import ExternalShopLinks from '@/components/ExternalShopLinks.vue';
 import GarmentVisual from '@/components/GarmentVisual.vue';
 import FlatLayCollageCanvas from '@/components/FlatLayCollageCanvas.vue';
 import TryOnPreviewPanel from '@/components/TryOnPreviewPanel.vue';
+import ImageLightboxModal, { type LightboxImageItem } from '@/components/ImageLightboxModal.vue';
 
 const CANVAS_MODE_KEY = 'alta_lookbook_canvas_mode';
 
@@ -61,6 +62,38 @@ const addItemQuery = ref('');
 const addingItemId = ref<number | null>(null);
 const promotingItemId = ref<number | null>(null);
 const expandedShopItemId = ref<number | null>(null);
+const inspoLightboxOpen = ref(false);
+
+const returnPostId = computed(() => {
+  const qId = Number(route.query.fromPostId);
+  if (qId > 0) return qId;
+  return lookbookStore.restyleOrigin?.postId || null;
+});
+
+const referenceInspoImage = computed(
+  () => lookbookStore.currentPlan?.inspirationImageUrl || lookbookStore.restyleOrigin?.coverImageUrl || null
+);
+
+const referenceLightboxImages = computed<LightboxImageItem[]>(() =>
+  referenceInspoImage.value
+    ? [
+        {
+          src: referenceInspoImage.value,
+          title: lookbookStore.restyleOrigin?.title || lookbookStore.currentPlan?.themeTitle || '原灵感穿搭参考图',
+          subtitle: '用于对照复刻搭配的原始灵感图片',
+        },
+      ]
+    : []
+);
+
+function backToSourceInspo() {
+  const targetId = returnPostId.value;
+  if (targetId && targetId > 0) {
+    router.push({ path: '/inspo', query: { postId: String(targetId) } });
+  } else {
+    router.push('/inspo');
+  }
+}
 
 function syncLookbookUrl(mode: 'grid' | 'collage' | 'tryon', planId?: number | null) {
   try {
@@ -72,12 +105,16 @@ function syncLookbookUrl(mode: 'grid' | 'collage' | 'tryon', planId?: number | n
   if (planId) {
     nextQuery.planId = String(planId);
   }
+  if (route.query.fromPostId) {
+    nextQuery.fromPostId = String(route.query.fromPostId);
+  }
   if (mode === 'collage' && route.query.studio === '1') {
     nextQuery.studio = '1';
   }
   if (
     route.query.mode !== nextQuery.mode ||
     route.query.planId !== nextQuery.planId ||
+    (route.query.fromPostId || undefined) !== nextQuery.fromPostId ||
     (route.query.studio || undefined) !== nextQuery.studio
   ) {
     router.replace({ path: '/lookbook', query: nextQuery });
@@ -243,6 +280,12 @@ async function generateWeatherLook() {
   if (lookbookStore.loading) return;
   lookbookStore.triggerMode = 'weather';
   activeTriggerBusy.value = 'weather';
+  lookbookStore.clearRestyleOrigin();
+  if (route.query.fromPostId) {
+    const q = { ...route.query };
+    delete q.fromPostId;
+    router.replace({ path: '/lookbook', query: q });
+  }
   try {
     await lookbookStore.generateRecommendation({
       triggerType: 'daily_weather',
@@ -297,6 +340,12 @@ async function generateAnchorLook() {
   lookbookStore.triggerMode = 'anchor';
   lookbookStore.anchorItemId = anchorItem.value.id;
   activeTriggerBusy.value = 'anchor';
+  lookbookStore.clearRestyleOrigin();
+  if (route.query.fromPostId) {
+    const q = { ...route.query };
+    delete q.fromPostId;
+    router.replace({ path: '/lookbook', query: q });
+  }
   try {
     await lookbookStore.generateRecommendation({
       triggerType: 'anchor_item',
@@ -686,6 +735,53 @@ async function handleRecordToday() {
             </div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Inspiration Restyle Context Strip (Quick visual comparison + one-click return to exact Inspo post) -->
+    <div
+      v-if="returnPostId || referenceInspoImage"
+      class="bg-white rounded-2xl border border-black/[0.08] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+    >
+      <div class="flex items-center gap-3 min-w-0 flex-1">
+        <button
+          v-if="referenceInspoImage"
+          type="button"
+          @click="inspoLightboxOpen = true"
+          title="点击放大对照原灵感图"
+          class="w-11 h-14 rounded-xl overflow-hidden bg-[#F5F5F5] border border-black/[0.08] shrink-0 group relative"
+        >
+          <img
+            :src="referenceInspoImage"
+            alt="原灵感参考图"
+            class="w-full h-full object-cover object-top group-hover:scale-105 transition"
+          />
+        </button>
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5">
+            <span class="px-2 py-0.5 rounded-full bg-black text-white text-[10.5px] font-medium">
+              灵感复刻对照
+            </span>
+            <span class="text-[11.5px] text-[#666666] truncate">
+              {{ referenceInspoImage ? '点击左侧缩略图可放大对照原图细节' : '当前方案源自社区灵感复刻' }}
+            </span>
+          </div>
+          <p class="text-[12.5px] font-medium text-black truncate mt-0.5">
+            {{ lookbookStore.restyleOrigin?.title || lookbookStore.currentPlan?.themeTitle || '同款灵感复刻' }}
+          </p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 shrink-0">
+        <button
+          v-if="returnPostId"
+          type="button"
+          @click="backToSourceInspo"
+          class="px-3.5 py-1.5 rounded-full bg-black hover:bg-[#262626] text-white text-[12px] font-medium inline-flex items-center gap-1 transition"
+        >
+          <AppIcon name="chevron-left" :size="13" />
+          返回原灵感页
+        </button>
       </div>
     </div>
 
@@ -1294,5 +1390,11 @@ async function handleRecordToday() {
         </div>
       </div>
     </div>
+
+    <ImageLightboxModal
+      :open="inspoLightboxOpen"
+      :images="referenceLightboxImages"
+      @close="inspoLightboxOpen = false"
+    />
   </section>
 </template>
